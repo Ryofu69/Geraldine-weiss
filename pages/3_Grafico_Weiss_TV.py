@@ -501,10 +501,13 @@ def cargar_cotizaciones_watchlist(tickers_tuple: tuple, años_weiss: int = 12):
 def cargar_datos_grafico_tv(ticker_symbol: str):
     t = yf.Ticker(ticker_symbol)
     info = {}
-    try:
-        info = t.info or {}
-    except Exception:
-        info = {}
+    for _intento in range(2):
+        try:
+            info = t.info or {}
+            if info and ("payoutRatio" in info or "trailingEps" in info or "sector" in info):
+                break
+        except Exception:
+            info = {}
 
     hist = t.history(period="max", auto_adjust=False)
     divs = pd.Series(dtype=float)
@@ -1547,28 +1550,76 @@ with col_right:
                 if div_paid and div_paid > 0 and flujo is not None:
                     pay_fcf_val = (div_paid / flujo) * 100.0 if flujo > 0 else 999.0
 
-            # Respaldo de Payout BPA directamente desde income_stmt + cashflow (misma divisa, sin depender de tk.info)
-            inc = tk_o.income_stmt
-            if inc is not None and not inc.empty:
-                ni_v = None
+            # Respaldo de Payout BPA priorizando TTM (igual que tk.info.payoutRatio en PC) y cayendo a anual FY solo si falta TTM
+            def _extraer_div_cf(df_c, sumar_4q=False):
+                if df_c is None or df_c.empty:
+                    return None
+                for lbl_d in ("Cash Dividends Paid", "Common Stock Dividend Paid", "Payment Of Dividends"):
+                    if lbl_d in df_c.index:
+                        s_d = df_c.loc[lbl_d].dropna()
+                        if sumar_4q:
+                            if len(s_d) >= 4 and abs(float(s_d.iloc[:4].sum())) > 0:
+                                return abs(float(s_d.iloc[:4].sum()))
+                        elif not s_d.empty and abs(float(s_d.iloc[0])) > 0:
+                            return abs(float(s_d.iloc[0]))
+                return None
+
+            def _extraer_ni_inc(df_i, sumar_4q=False):
+                if df_i is None or df_i.empty:
+                    return None
                 for lbl_ni in ("Net Income", "Net Income Common Stockholders", "Net Income Continuous Operations"):
-                    if lbl_ni in inc.index:
-                        s_ni = inc.loc[lbl_ni].dropna()
-                        if not s_ni.empty:
-                            ni_v = float(s_ni.iloc[0])
-                            break
+                    if lbl_ni in df_i.index:
+                        s_ni = df_i.loc[lbl_ni].dropna()
+                        if sumar_4q:
+                            if len(s_ni) >= 4:
+                                return float(s_ni.iloc[:4].sum())
+                        elif not s_ni.empty:
+                            return float(s_ni.iloc[0])
+                return None
+
+            # 1) Prioridad TTM oficial (ttm_cashflow / ttm_income_stmt -> coincide con PC ~1%)
+            div_ttm_v = ni_ttm_v = None
+            try:
+                div_ttm_v = _extraer_div_cf(tk_o.ttm_cashflow, sumar_4q=False)
+            except Exception:
+                pass
+            try:
+                ni_ttm_v = _extraer_ni_inc(tk_o.ttm_income_stmt, sumar_4q=False)
+            except Exception:
+                pass
+
+            # 2) Respaldo suma de últimos 4 trimestres (quarterly_cashflow / quarterly_income_stmt)
+            if div_ttm_v is None:
+                try:
+                    div_ttm_v = _extraer_div_cf(tk_o.quarterly_cashflow, sumar_4q=True)
+                except Exception:
+                    pass
+            if ni_ttm_v is None:
+                try:
+                    ni_ttm_v = _extraer_ni_inc(tk_o.quarterly_income_stmt, sumar_4q=True)
+                except Exception:
+                    pass
+
+            if div_ttm_v and div_ttm_v > 0 and ni_ttm_v is not None:
+                pay_bpa_fb = (div_ttm_v / ni_ttm_v) * 100.0 if ni_ttm_v > 0 else -1.0
+            elif div_paid and div_paid > 0 and ni_ttm_v is not None:
+                # Híbrido (p. ej. COL.MC con dividendos anuales + Net Income TTM)
+                pay_bpa_fb = (div_paid / ni_ttm_v) * 100.0 if ni_ttm_v > 0 else -1.0
+            else:
+                # 3) Último respaldo: estados anuales FY (income_stmt + cashflow)
+                inc = tk_o.income_stmt
+                ni_v = _extraer_ni_inc(inc, sumar_4q=False)
                 if div_paid and div_paid > 0 and ni_v is not None:
                     pay_bpa_fb = (div_paid / ni_v) * 100.0 if ni_v > 0 else -1.0
-                elif fwd_div > 0:
+                elif fwd_div > 0 and inc is not None and not inc.empty:
                     for lbl_e in ("Diluted EPS", "Basic EPS"):
                         if lbl_e in inc.index:
                             s_e = inc.loc[lbl_e].dropna()
                             if not s_e.empty:
                                 ev = float(s_e.iloc[0])
-                                if ev > 0:
-                                    pay_bpa_fb = (fwd_div / ev) * 100.0
-                                else:
-                                    pay_bpa_fb = -1.0
+                                if tk_sym.upper().endswith(".L") and abs(ev) > 50:
+                                    ev = ev / 100.0
+                                pay_bpa_fb = (fwd_div / ev) * 100.0 if ev > 0 else -1.0
                                 break
         except Exception:
             pass
