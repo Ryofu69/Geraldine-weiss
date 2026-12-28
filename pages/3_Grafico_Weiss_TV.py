@@ -1596,74 +1596,32 @@ with col_right:
     etq_fcf_ring = "OCF" if es_reit_p else "FCF"
 
     if payout_pct > 0 or tiene_fcf_ring:
-        import math as _math
-        r_out, sw_out = 54.0, 11.0
-        r_in, sw_in = 38.0, 10.0
-        c_out = 2.0 * _math.pi * r_out
-        c_in = 2.0 * _math.pi * r_in
+        def _donut_css_tv(pct_real: float, col_ring: str, titulo_ring: str) -> str:
+            pct_clamp = max(0.0, min(100.0, float(pct_real)))
+            txt_c = ">500%" if pct_real >= 500 else f_num(pct_real, 1, "%")
+            return (
+                f'<div style="display:flex;flex-direction:column;align-items:center;gap:6px;">'
+                f'<div style="width:94px;height:94px;border-radius:50%;'
+                f'background:conic-gradient({col_ring} 0% {pct_clamp:.1f}%, #2a2e39 {pct_clamp:.1f}% 100%);'
+                f'display:flex;align-items:center;justify-content:center;">'
+                f'<div style="width:68px;height:68px;border-radius:50%;background:#131722;'
+                f'display:flex;align-items:center;justify-content:center;'
+                f'color:{col_ring};font-size:0.92rem;font-weight:800;font-variant-numeric:tabular-nums;">'
+                f'{txt_c}</div></div>'
+                f'<div style="font-size:0.78rem;color:#b2b5be;font-weight:600;text-align:center;">{titulo_ring}</div>'
+                f'</div>'
+            )
 
-        svg_parts = []
+        donuts_list = []
         if payout_pct > 0:
-            dash_out = (payout_clamped / 100.0) * c_out
-            svg_parts.append(
-                f'<circle cx="66" cy="66" r="{r_out}" fill="none" stroke="#2a2e39" stroke-width="{sw_out}" />'
-                f'<circle cx="66" cy="66" r="{r_out}" fill="none" stroke="{col_payout}" stroke-width="{sw_out}" '
-                f'stroke-dasharray="{dash_out:.2f} {c_out:.2f}" transform="rotate(-90 66 66)">'
-                f'<title>Payout BPA: {f_num(payout_pct, 1, "%")}</title></circle>'
-            )
+            donuts_list.append(_donut_css_tv(payout_pct, col_payout, "Payout BPA"))
         if tiene_fcf_ring:
-            fcf_clamped = max(0.0, min(100.0, float(payout_fcf_pct)))
-            fcf_txt_real = ">500%" if payout_fcf_pct >= 500 else f_num(payout_fcf_pct, 1, "%")
-            r_use, sw_use, c_use = (r_in, sw_in, c_in) if payout_pct > 0 else (r_out, sw_out, c_out)
-            dash_in = (fcf_clamped / 100.0) * c_use
-            svg_parts.append(
-                f'<circle cx="66" cy="66" r="{r_use}" fill="none" stroke="#222631" stroke-width="{sw_use}" />'
-                f'<circle cx="66" cy="66" r="{r_use}" fill="none" stroke="{col_payout_fcf}" stroke-width="{sw_use}" '
-                f'stroke-dasharray="{dash_in:.2f} {c_use:.2f}" transform="rotate(-90 66 66)">'
-                f'<title>Payout {etq_fcf_ring}: {fcf_txt_real}</title></circle>'
-            )
-
-        if payout_pct > 0 and tiene_fcf_ring:
-            fcf_lbl_c = ">500%" if payout_fcf_pct >= 500 else f_num(payout_fcf_pct, 0, "%")
-            svg_parts.append(
-                f'<text x="66" y="62" text-anchor="middle" fill="{col_payout}" font-size="14.5" font-weight="800" font-family="system-ui, -apple-system, sans-serif">{f_num(payout_pct, 0, "%")}</text>'
-                f'<text x="66" y="79" text-anchor="middle" fill="{col_payout_fcf}" font-size="12.5" font-weight="700" font-family="system-ui, -apple-system, sans-serif">{fcf_lbl_c}</text>'
-            )
-        elif payout_pct > 0:
-            svg_parts.append(
-                f'<text x="66" y="71" text-anchor="middle" fill="{col_payout}" font-size="15.5" font-weight="800" font-family="system-ui, -apple-system, sans-serif">{f_num(payout_pct, 1, "%")}</text>'
-            )
-        elif tiene_fcf_ring:
-            fcf_lbl_c = ">500%" if payout_fcf_pct >= 500 else f_num(payout_fcf_pct, 1, "%")
-            svg_parts.append(
-                f'<text x="66" y="71" text-anchor="middle" fill="{col_payout_fcf}" font-size="15.5" font-weight="800" font-family="system-ui, -apple-system, sans-serif">{fcf_lbl_c}</text>'
-            )
-
-        leg_rows = []
-        if payout_pct > 0:
-            leg_rows.append(
-                f'<div style="display:flex;align-items:center;gap:6px;margin-bottom:5px;font-size:0.78rem;color:#b2b5be;white-space:nowrap;">'
-                f'<span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:{col_payout};flex-shrink:0;"></span>'
-                f'<span>Exterior · BPA: <strong style="color:{col_payout};">{f_num(payout_pct, 1, "%")}</strong></span></div>'
-            )
-        if tiene_fcf_ring:
-            fcf_lbl_l = ">500%" if payout_fcf_pct >= 500 else f_num(payout_fcf_pct, 1, "%")
-            leg_rows.append(
-                f'<div style="display:flex;align-items:center;gap:6px;margin-bottom:5px;font-size:0.78rem;color:#b2b5be;white-space:nowrap;">'
-                f'<span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:{col_payout_fcf};flex-shrink:0;"></span>'
-                f'<span>Interior · {etq_fcf_ring}: <strong style="color:{col_payout_fcf};">{fcf_lbl_l}</strong></span></div>'
-            )
-        leg_rows.append(
-            '<div style="display:flex;align-items:center;gap:6px;font-size:0.76rem;color:#868993;white-space:nowrap;">'
-            '<span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:#363a45;flex-shrink:0;"></span>'
-            '<span>Retenido</span></div>'
-        )
+            donuts_list.append(_donut_css_tv(float(payout_fcf_pct), col_payout_fcf, f"Payout {etq_fcf_ring}"))
 
         donut_html = (
-            '<div class="notranslate" translate="no" style="display:flex;align-items:center;justify-content:center;gap:14px;padding:6px 4px 10px 4px;flex-wrap:wrap;">'
-            f'<svg viewBox="0 0 132 132" width="124" height="124" style="display:block;flex-shrink:0;overflow:visible;">{"".join(svg_parts)}</svg>'
-            f'<div style="display:flex;flex-direction:column;justify-content:center;">{"".join(leg_rows)}</div>'
-            '</div>'
+            '<div class="notranslate" translate="no" '
+            'style="display:flex;flex-direction:row;align-items:center;justify-content:space-evenly;gap:14px;padding:8px 4px 12px 4px;">'
+            f'{"".join(donuts_list)}</div>'
         )
         st.markdown(donut_html, unsafe_allow_html=True)
 
