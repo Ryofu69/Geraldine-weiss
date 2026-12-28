@@ -1596,95 +1596,76 @@ with col_right:
     etq_fcf_ring = "OCF" if es_reit_p else "FCF"
 
     if payout_pct > 0 or tiene_fcf_ring:
-        fig_donut = go.Figure()
-        # Anillo EXTERIOR: Payout BPA
+        import math as _math
+        r_out, sw_out = 54.0, 11.0
+        r_in, sw_in = 38.0, 10.0
+        c_out = 2.0 * _math.pi * r_out
+        c_in = 2.0 * _math.pi * r_in
+
+        svg_parts = []
         if payout_pct > 0:
-            fig_donut.add_trace(
-                go.Pie(
-                    values=[payout_clamped, retenido],
-                    labels=["Payout BPA", "Retenido (BPA)"],
-                    hole=0.72,
-                    marker=dict(colors=[col_payout, "#2a2e39"], line=dict(color="#131722", width=1.5)),
-                    textinfo="none",
-                    hovertemplate=f"<b>%{{label}}</b>: %{{value:.1f}}% (Real: {f_num(payout_pct, 1, '%')})<extra></extra>",
-                    sort=False,
-                    showlegend=False,
-                    domain=dict(x=[0.0, 0.54], y=[0.0, 1.0]),
-                )
+            dash_out = (payout_clamped / 100.0) * c_out
+            svg_parts.append(
+                f'<circle cx="66" cy="66" r="{r_out}" fill="none" stroke="#2a2e39" stroke-width="{sw_out}" />'
+                f'<circle cx="66" cy="66" r="{r_out}" fill="none" stroke="{col_payout}" stroke-width="{sw_out}" '
+                f'stroke-dasharray="{dash_out:.2f} {c_out:.2f}" transform="rotate(-90 66 66)">'
+                f'<title>Payout BPA: {f_num(payout_pct, 1, "%")}</title></circle>'
             )
-        # Anillo INTERIOR concéntrico: Payout FCF (o OCF en REITs)
         if tiene_fcf_ring:
             fcf_clamped = max(0.0, min(100.0, float(payout_fcf_pct)))
-            fcf_ret = max(0.0, 100.0 - fcf_clamped)
             fcf_txt_real = ">500%" if payout_fcf_pct >= 500 else f_num(payout_fcf_pct, 1, "%")
-            fig_donut.add_trace(
-                go.Pie(
-                    values=[fcf_clamped, fcf_ret],
-                    labels=[f"Payout {etq_fcf_ring}", f"Retenido ({etq_fcf_ring})"],
-                    hole=0.64,
-                    marker=dict(colors=[col_payout_fcf, "#222631"], line=dict(color="#131722", width=1.5)),
-                    textinfo="none",
-                    hovertemplate=f"<b>%{{label}}</b>: %{{value:.1f}}% (Real: {fcf_txt_real})<extra></extra>",
-                    sort=False,
-                    showlegend=False,
-                    domain=dict(x=[0.095, 0.445], y=[0.175, 0.825]) if payout_pct > 0 else dict(x=[0.0, 0.54], y=[0.0, 1.0]),
-                )
+            r_use, sw_use, c_use = (r_in, sw_in, c_in) if payout_pct > 0 else (r_out, sw_out, c_out)
+            dash_in = (fcf_clamped / 100.0) * c_use
+            svg_parts.append(
+                f'<circle cx="66" cy="66" r="{r_use}" fill="none" stroke="#222631" stroke-width="{sw_use}" />'
+                f'<circle cx="66" cy="66" r="{r_use}" fill="none" stroke="{col_payout_fcf}" stroke-width="{sw_use}" '
+                f'stroke-dasharray="{dash_in:.2f} {c_use:.2f}" transform="rotate(-90 66 66)">'
+                f'<title>Payout {etq_fcf_ring}: {fcf_txt_real}</title></circle>'
             )
 
-        # Texto central compacto + leyenda lateral limpia
-        anot_donut = []
         if payout_pct > 0 and tiene_fcf_ring:
             fcf_lbl_c = ">500%" if payout_fcf_pct >= 500 else f_num(payout_fcf_pct, 0, "%")
-            anot_donut.append(dict(
-                text=(
-                    f"<span style='color:{col_payout}; font-size:11px;'><b>{f_num(payout_pct, 0, '%')}</b></span>"
-                    f"<br><span style='color:{col_payout_fcf}; font-size:10px;'><b>{fcf_lbl_c}</b></span>"
-                ),
-                x=0.27, y=0.50, xanchor="center", yanchor="middle", showarrow=False,
-            ))
+            svg_parts.append(
+                f'<text x="66" y="62" text-anchor="middle" fill="{col_payout}" font-size="14.5" font-weight="800" font-family="system-ui, -apple-system, sans-serif">{f_num(payout_pct, 0, "%")}</text>'
+                f'<text x="66" y="79" text-anchor="middle" fill="{col_payout_fcf}" font-size="12.5" font-weight="700" font-family="system-ui, -apple-system, sans-serif">{fcf_lbl_c}</text>'
+            )
         elif payout_pct > 0:
-            anot_donut.append(dict(
-                text=f"<b>{f_num(payout_pct, 1, '%')}</b>",
-                x=0.27, y=0.50, xanchor="center", yanchor="middle",
-                font=dict(size=12.5, color=col_payout), showarrow=False,
-            ))
+            svg_parts.append(
+                f'<text x="66" y="71" text-anchor="middle" fill="{col_payout}" font-size="15.5" font-weight="800" font-family="system-ui, -apple-system, sans-serif">{f_num(payout_pct, 1, "%")}</text>'
+            )
         elif tiene_fcf_ring:
             fcf_lbl_c = ">500%" if payout_fcf_pct >= 500 else f_num(payout_fcf_pct, 1, "%")
-            anot_donut.append(dict(
-                text=f"<b>{fcf_lbl_c}</b>",
-                x=0.27, y=0.50, xanchor="center", yanchor="middle",
-                font=dict(size=12.5, color=col_payout_fcf), showarrow=False,
-            ))
+            svg_parts.append(
+                f'<text x="66" y="71" text-anchor="middle" fill="{col_payout_fcf}" font-size="15.5" font-weight="800" font-family="system-ui, -apple-system, sans-serif">{fcf_lbl_c}</text>'
+            )
 
-        # Leyenda lateral derecha clara indicando anillo exterior (BPA) e interior (FCF)
-        leg_lines = []
+        leg_rows = []
         if payout_pct > 0:
-            leg_lines.append(
-                f"<span style='color:{col_payout};'>●</span> Exterior · BPA: "
-                f"<span style='color:{col_payout};'><b>{f_num(payout_pct, 1, '%')}</b></span>"
+            leg_rows.append(
+                f'<div style="display:flex;align-items:center;gap:6px;margin-bottom:5px;font-size:0.78rem;color:#b2b5be;white-space:nowrap;">'
+                f'<span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:{col_payout};flex-shrink:0;"></span>'
+                f'<span>Exterior · BPA: <strong style="color:{col_payout};">{f_num(payout_pct, 1, "%")}</strong></span></div>'
             )
         if tiene_fcf_ring:
             fcf_lbl_l = ">500%" if payout_fcf_pct >= 500 else f_num(payout_fcf_pct, 1, "%")
-            leg_lines.append(
-                f"<span style='color:{col_payout_fcf};'>●</span> Interior · {etq_fcf_ring}: "
-                f"<span style='color:{col_payout_fcf};'><b>{fcf_lbl_l}</b></span>"
+            leg_rows.append(
+                f'<div style="display:flex;align-items:center;gap:6px;margin-bottom:5px;font-size:0.78rem;color:#b2b5be;white-space:nowrap;">'
+                f'<span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:{col_payout_fcf};flex-shrink:0;"></span>'
+                f'<span>Interior · {etq_fcf_ring}: <strong style="color:{col_payout_fcf};">{fcf_lbl_l}</strong></span></div>'
             )
-        leg_lines.append("<span style='color:#4b5563;'>●</span> Retenido")
-        anot_donut.append(dict(
-            text="<br>".join(leg_lines),
-            x=0.58, y=0.50, xanchor="left", yanchor="middle", align="left",
-            font=dict(size=11, color="#b2b5be"), showarrow=False,
-        ))
-
-        fig_donut.update_layout(
-            paper_bgcolor="#131722",
-            plot_bgcolor="#131722",
-            height=155,
-            margin=dict(l=2, r=4, t=4, b=4),
-            showlegend=False,
-            annotations=anot_donut,
+        leg_rows.append(
+            '<div style="display:flex;align-items:center;gap:6px;font-size:0.76rem;color:#868993;white-space:nowrap;">'
+            '<span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:#363a45;flex-shrink:0;"></span>'
+            '<span>Retenido</span></div>'
         )
-        st.plotly_chart(fig_donut, use_container_width=True, config={"displayModeBar": False})
+
+        donut_html = (
+            '<div class="notranslate" translate="no" style="display:flex;align-items:center;justify-content:center;gap:14px;padding:6px 4px 10px 4px;flex-wrap:wrap;">'
+            f'<svg viewBox="0 0 132 132" width="124" height="124" style="display:block;flex-shrink:0;overflow:visible;">{"".join(svg_parts)}</svg>'
+            f'<div style="display:flex;flex-direction:column;justify-content:center;">{"".join(leg_rows)}</div>'
+            '</div>'
+        )
+        st.markdown(donut_html, unsafe_allow_html=True)
 
     st.markdown(
         f"""
