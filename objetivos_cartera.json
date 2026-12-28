@@ -1,0 +1,11 @@
+{
+  "nombre_cartera": "Mi cartera DGI",
+  "divisa_base": "EUR",
+  "doble_retencion": false,
+  "liquidez": 0.0,
+  "objetivo_inversion": 75000.0,
+  "objetivo_div_mensual": 150.0,
+  "etiqueta_meta_3": "Alquiler",
+  "objetivo_meta_3": 250.0,
+  "grupos": {}
+}
