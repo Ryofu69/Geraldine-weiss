@@ -1978,8 +1978,6 @@ def ejecutar_analisis_completo():
             y=df_graf["Banda_Justo"],
             name=f"Precio Justo ({f_num(yield_medio, 2, '%')})",
             line=dict(color="rgba(255,255,255,0.55)", width=1.4, dash="dash", shape="hv"),
-            fill="tonexty",
-            fillcolor="rgba(33, 195, 84, 0.08)",
         )
     )
     fig_weiss.add_trace(
@@ -1988,8 +1986,6 @@ def ejecutar_analisis_completo():
             y=df_graf["Banda_Venta"],
             name=f"Techo Venta ({f_num(yield_sobrevalorado, 2, '%')})",
             line=dict(color="#ff4b4b", width=2.0, shape="hv"),
-            fill="tonexty",
-            fillcolor="rgba(255, 75, 75, 0.08)",
         )
     )
 
