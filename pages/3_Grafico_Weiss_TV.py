@@ -1500,12 +1500,15 @@ with col_right:
     st.markdown('<div class="tv-panel-header" style="margin-top:4px;"><span>💰 Dividendos & Weiss</span></div>', unsafe_allow_html=True)
 
     @st.cache_data(ttl=3600, show_spinner=False)
-    def _cargar_payout_fcf_tv(tk_sym: str, fwd_div: float, sh_out: float, fcf_info: float, ocf_info: float, fin_curr: str, prc_curr: str, es_reit_f: bool) -> float | None:
-        """Calcula Payout sobre FCF (o OCF para REITs) usando misma divisa del cashflow."""
+    def _cargar_payouts_estados_tv(tk_sym: str, fwd_div: float, sh_out: float, fcf_info: float, ocf_info: float, fin_curr: str, prc_curr: str, es_reit_f: bool) -> tuple[float | None, float | None]:
+        """Calcula (Payout BPA respaldo, Payout FCF/OCF) usando estados financieros (timeseries, resistente a bloqueos de info en nube/móvil)."""
+        pay_bpa_fb = None
+        pay_fcf_val = None
+        div_paid = None
         try:
-            cf = yf.Ticker(tk_sym).cashflow
+            tk_o = yf.Ticker(tk_sym)
+            cf = tk_o.cashflow
             if cf is not None and not cf.empty:
-                div_paid = None
                 for lbl_d in ("Cash Dividends Paid", "Common Stock Dividend Paid", "Payment Of Dividends"):
                     if lbl_d in cf.index:
                         s_d = cf.loc[lbl_d].dropna()
@@ -1542,20 +1545,43 @@ with col_right:
                         if ocf_v is not None:
                             flujo = ocf_v - (capex_v or 0.0)
                 if div_paid and div_paid > 0 and flujo is not None:
-                    if flujo > 0:
-                        return (div_paid / flujo) * 100.0
-                    return 999.0
+                    pay_fcf_val = (div_paid / flujo) * 100.0 if flujo > 0 else 999.0
+
+            # Respaldo de Payout BPA directamente desde income_stmt + cashflow (misma divisa, sin depender de tk.info)
+            inc = tk_o.income_stmt
+            if inc is not None and not inc.empty:
+                ni_v = None
+                for lbl_ni in ("Net Income", "Net Income Common Stockholders", "Net Income Continuous Operations"):
+                    if lbl_ni in inc.index:
+                        s_ni = inc.loc[lbl_ni].dropna()
+                        if not s_ni.empty:
+                            ni_v = float(s_ni.iloc[0])
+                            break
+                if div_paid and div_paid > 0 and ni_v is not None:
+                    pay_bpa_fb = (div_paid / ni_v) * 100.0 if ni_v > 0 else -1.0
+                elif fwd_div > 0:
+                    for lbl_e in ("Diluted EPS", "Basic EPS"):
+                        if lbl_e in inc.index:
+                            s_e = inc.loc[lbl_e].dropna()
+                            if not s_e.empty:
+                                ev = float(s_e.iloc[0])
+                                if ev > 0:
+                                    pay_bpa_fb = (fwd_div / ev) * 100.0
+                                else:
+                                    pay_bpa_fb = -1.0
+                                break
         except Exception:
             pass
 
-        # Respaldo con info.freeCashflow / sharesOutstanding si coincide la divisa
-        flujo_inf = ocf_info if es_reit_f else fcf_info
-        if flujo_inf and flujo_inf > 0 and sh_out and sh_out > 0 and fwd_div > 0:
-            if (not fin_curr) or (fin_curr.upper() == prc_curr.upper()):
-                fcf_ps = flujo_inf / sh_out
-                if fcf_ps > 0:
-                    return (fwd_div / fcf_ps) * 100.0
-        return None
+        # Respaldo FCF con info.freeCashflow / sharesOutstanding si coincide la divisa
+        if pay_fcf_val is None:
+            flujo_inf = ocf_info if es_reit_f else fcf_info
+            if flujo_inf and flujo_inf > 0 and sh_out and sh_out > 0 and fwd_div > 0:
+                if (not fin_curr) or (fin_curr.upper() == prc_curr.upper()):
+                    fcf_ps = flujo_inf / sh_out
+                    if fcf_ps > 0:
+                        pay_fcf_val = (fwd_div / fcf_ps) * 100.0
+        return pay_bpa_fb, pay_fcf_val
 
     # Colores de Payout sincronizados con Analizador.py (verde / amarillo / rojo según sector)
     sec_p_l = (info.get("sector") or "").lower()
@@ -1578,7 +1604,7 @@ with col_right:
             return "#faca2b"
         return "#ff4b4b"
 
-    payout_fcf_pct = _cargar_payout_fcf_tv(
+    payout_bpa_fb, payout_fcf_pct = _cargar_payouts_estados_tv(
         ticker_activo,
         float(forward_div),
         _safe("sharesOutstanding", 0.0),
@@ -1587,7 +1613,13 @@ with col_right:
         str(info.get("financialCurrency") or ""),
         currency,
         es_reit_p,
-    ) if tiene_weiss else None
+    ) if (tiene_weiss or payout_pct > 0) else (None, None)
+
+    # Si tk.info falló o vino sin payoutRatio/EPS (frecuente en móvil/nube), usar el respaldo de estados financieros
+    if payout_pct <= 0 and payout_bpa_fb is not None and payout_bpa_fb > 0:
+        payout_pct = float(payout_bpa_fb)
+        payout_clamped = max(0.0, min(100.0, payout_pct))
+        retenido = max(0.0, 100.0 - payout_clamped)
 
     col_payout = _color_payout_tv(payout_pct, es_fcf=False)
     col_payout_fcf = _color_payout_tv(payout_fcf_pct, es_fcf=True)
@@ -1595,33 +1627,42 @@ with col_right:
     tiene_fcf_ring = (payout_fcf_pct is not None and payout_fcf_pct > 0)
     etq_fcf_ring = "OCF" if es_reit_p else "FCF"
 
-    if payout_pct > 0 or tiene_fcf_ring:
-        def _donut_css_tv(pct_real: float, col_ring: str, titulo_ring: str) -> str:
-            pct_clamp = max(0.0, min(100.0, float(pct_real)))
-            txt_c = ">500%" if pct_real >= 500 else f_num(pct_real, 1, "%")
+    if tiene_weiss or payout_pct > 0 or tiene_fcf_ring:
+        def _donut_css_tv(pct_real: float | None, col_ring: str, titulo_ring: str, neg_lbl: str = "Neg.") -> str:
+            if pct_real is None:
+                pct_clamp = 0.0
+                col_use = "#6b7280"
+                txt_c = "N/D"
+            elif pct_real < 0 or pct_real >= 999:
+                pct_clamp = 100.0
+                col_use = "#ff4b4b"
+                txt_c = neg_lbl
+            else:
+                pct_clamp = max(0.0, min(100.0, float(pct_real)))
+                col_use = col_ring
+                txt_c = ">500%" if pct_real >= 500 else f_num(pct_real, 1, "%")
             return (
                 f'<div style="display:flex;flex-direction:column;align-items:center;gap:6px;">'
-                f'<div style="width:94px;height:94px;border-radius:50%;'
-                f'background:conic-gradient({col_ring} 0% {pct_clamp:.1f}%, #2a2e39 {pct_clamp:.1f}% 100%);'
+                f'<div style="width:92px;height:92px;border-radius:50%;'
+                f'background:conic-gradient({col_use} 0% {pct_clamp:.1f}%, #2a2e39 {pct_clamp:.1f}% 100%);'
                 f'display:flex;align-items:center;justify-content:center;">'
-                f'<div style="width:68px;height:68px;border-radius:50%;background:#131722;'
+                f'<div style="width:66px;height:66px;border-radius:50%;background:#131722;'
                 f'display:flex;align-items:center;justify-content:center;'
-                f'color:{col_ring};font-size:0.92rem;font-weight:800;font-variant-numeric:tabular-nums;">'
+                f'color:{col_use};font-size:0.90rem;font-weight:800;font-variant-numeric:tabular-nums;">'
                 f'{txt_c}</div></div>'
                 f'<div style="font-size:0.78rem;color:#b2b5be;font-weight:600;text-align:center;">{titulo_ring}</div>'
                 f'</div>'
             )
 
-        donuts_list = []
-        if payout_pct > 0:
-            donuts_list.append(_donut_css_tv(payout_pct, col_payout, "Payout BPA"))
-        if tiene_fcf_ring:
-            donuts_list.append(_donut_css_tv(float(payout_fcf_pct), col_payout_fcf, f"Payout {etq_fcf_ring}"))
+        bpa_val_d = payout_pct if payout_pct > 0 else (-1.0 if (bpa_ttm < 0 or (payout_bpa_fb is not None and payout_bpa_fb < 0)) else None)
+        fcf_val_d = float(payout_fcf_pct) if (payout_fcf_pct is not None and payout_fcf_pct > 0) else None
+        d_bpa = _donut_css_tv(bpa_val_d, col_payout, "Payout BPA", neg_lbl="BPA<0")
+        d_fcf = _donut_css_tv(fcf_val_d, col_payout_fcf, f"Payout {etq_fcf_ring}", neg_lbl=f"{etq_fcf_ring}<0")
 
         donut_html = (
             '<div class="notranslate" translate="no" '
-            'style="display:flex;flex-direction:row;align-items:center;justify-content:space-evenly;gap:14px;padding:8px 4px 12px 4px;">'
-            f'{"".join(donuts_list)}</div>'
+            'style="display:grid;grid-template-columns:1fr 1fr;align-items:center;justify-items:center;gap:12px;padding:8px 4px 12px 4px;">'
+            f'{d_bpa}{d_fcf}</div>'
         )
         st.markdown(donut_html, unsafe_allow_html=True)
 
