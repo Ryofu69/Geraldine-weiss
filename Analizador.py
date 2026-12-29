@@ -857,8 +857,8 @@ def auditar_integridad_yahoo(divs_anuales: pd.Series, div_actual: float, forward
         diff_pct = abs(ref_yahoo - div_actual) / ref_yahoo * 100.0
         if diff_pct >= 25.0:
             alertas.append(
-                f"El dividendo anual calculado ({f_num(div_actual, 3, sym)}) difiere un <b>{f_num(diff_pct, 0)}%</b> "
-                f"del dato {ref_etiq} ({f_num(ref_yahoo, 3, sym)}). Habitual en bolsas europeas cuando Yahoo omite pagos."
+                f"El dividendo anual calculado ({f_num(div_actual, 2, sym)}) difiere un <b>{f_num(diff_pct, 0)}%</b> "
+                f"del dato {ref_etiq} ({f_num(ref_yahoo, 2, sym)}). Habitual en bolsas europeas cuando Yahoo omite pagos."
             )
 
     if len(divs_anuales) >= 3:
@@ -2137,7 +2137,7 @@ def ejecutar_analisis_completo():
         except Exception:
             pass
 
-    aviso_fx = f" · 💱 FX {curr_fin}→{currency} ({f_num(fx_rate, 3)})" if fx_rate != 1.0 else ""
+    aviso_fx = f" · 💱 FX {curr_fin}→{currency} ({f_num(fx_rate, 2)})" if fx_rate != 1.0 else ""
     hora_str = ahora_madrid.strftime("%H:%M")
 
     rat_badge_cls = "badge-verde" if rat_eval_sc_az >= 7.0 else ("badge-ambar" if rat_eval_sc_az >= 5.0 else "badge-rojo")
@@ -2462,6 +2462,7 @@ def ejecutar_analisis_completo():
         height=430,
         margin=dict(l=0, r=0, t=12, b=0),
         hovermode="x unified",
+        yaxis_hoverformat=".2f",
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(0,0,0,0)",
         xaxis_rangeslider_visible=False,
@@ -2904,6 +2905,7 @@ def ejecutar_analisis_completo():
                 height=320,
                 barmode="group",
                 hovermode="x unified",
+        yaxis_hoverformat=".2f",
                 margin=dict(l=0, r=0, t=22, b=50),
                 paper_bgcolor="rgba(0,0,0,0)",
                 plot_bgcolor="rgba(0,0,0,0)",
@@ -2949,6 +2951,7 @@ def ejecutar_analisis_completo():
             margin=dict(l=0, r=0, t=14, b=46),
             yaxis_title="Rentabilidad (%)",
             hovermode="x unified",
+        yaxis_hoverformat=".2f",
             paper_bgcolor="rgba(0,0,0,0)",
             plot_bgcolor="rgba(0,0,0,0)",
             legend=dict(orientation="h", yanchor="top", y=-0.18, xanchor="center", x=0.5),
@@ -2988,6 +2991,7 @@ def ejecutar_analisis_completo():
             margin=dict(l=0, r=0, t=14, b=46),
             yaxis=dict(title="Caída desde Máximos (%)", ticksuffix="%"),
             hovermode="x unified",
+        yaxis_hoverformat=".2f",
             paper_bgcolor="rgba(0,0,0,0)",
             plot_bgcolor="rgba(0,0,0,0)",
             showlegend=False,
@@ -3029,6 +3033,7 @@ def ejecutar_analisis_completo():
                 height=310,
                 barmode="group",
                 hovermode="x unified",
+        yaxis_hoverformat=".2f",
                 margin=dict(l=0, r=0, t=16, b=48),
                 paper_bgcolor="rgba(0,0,0,0)",
                 plot_bgcolor="rgba(0,0,0,0)",
@@ -3107,6 +3112,7 @@ def ejecutar_analisis_completo():
                 height=310,
                 barmode="group",
                 hovermode="x unified",
+        yaxis_hoverformat=".2f",
                 margin=dict(l=0, r=0, t=16, b=48),
                 paper_bgcolor="rgba(0,0,0,0)",
                 plot_bgcolor="rgba(0,0,0,0)",
@@ -3145,6 +3151,7 @@ def ejecutar_analisis_completo():
                     height=310,
                     margin=dict(l=0, r=0, t=20, b=66),
                     hovermode="y unified",
+                    xaxis_hoverformat=".2f",
                     paper_bgcolor="rgba(0,0,0,0)",
                     plot_bgcolor="rgba(0,0,0,0)",
                     legend=dict(orientation="h", yanchor="top", y=-0.24, xanchor="center", x=0.5),
@@ -3373,6 +3380,7 @@ def ejecutar_analisis_completo():
             height=330,
             margin=dict(l=0, r=0, t=12, b=40),
             hovermode="x unified",
+        yaxis_hoverformat=".2f",
             paper_bgcolor="rgba(0,0,0,0)",
             plot_bgcolor="rgba(0,0,0,0)",
             legend=dict(orientation="h", yanchor="top", y=-0.18, xanchor="center", x=0.5),
@@ -3534,6 +3542,7 @@ def ejecutar_analisis_completo():
                 height=720,
                 margin=dict(l=0, r=0, t=12, b=0),
                 hovermode="x unified",
+        yaxis_hoverformat=".2f",
                 paper_bgcolor="rgba(0,0,0,0)",
                 plot_bgcolor="rgba(0,0,0,0)",
                 xaxis_rangeslider_visible=False,
@@ -3606,8 +3615,8 @@ def ejecutar_analisis_completo():
                 filas_div.append(
                     {
                         "Año": etiq,
-                        f"Bruto Yahoo ({sym})": f_num(vb, 4),
-                        f"Usado Weiss ({sym})": f_num(vn, 4),
+                        f"Bruto Yahoo ({sym})": f_num(vb, 2),
+                        f"Usado Weiss ({sym})": f_num(vn, 2),
                         "YoY": "—" if pd.isna(vy) else f_num(vy, 1, "%", True),
                     }
                 )
@@ -3619,7 +3628,7 @@ def ejecutar_analisis_completo():
                 df_crudos = pd.DataFrame(
                     {
                         "Fecha Ex-Div": divs_clean.index.strftime("%d/%m/%Y"),
-                        f"Importe ({sym})": [f_num(v, 4) for v in divs_clean.values],
+                        f"Importe ({sym})": [f_num(v, 2) for v in divs_clean.values],
                     }
                 ).iloc[::-1]
                 st.dataframe(df_crudos, use_container_width=True, hide_index=True, height=260)

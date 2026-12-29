@@ -563,6 +563,85 @@ def cargar_cotizaciones_watchlist(tickers_tuple: tuple, años_weiss: int = 12):
     return pd.DataFrame(rows)
 
 
+@st.cache_data(ttl=4, show_spinner=False)
+def obtener_tick_vivo_activo(ticker_symbol: str, es_uk_flag: bool, precio_ref: float) -> dict:
+    """Tick ligero en vivo (~0,2s vía fast_info) para actualizar cotización y % sin recargar la página."""
+    out = {}
+    try:
+        fi = yf.Ticker(ticker_symbol).fast_info
+        lp = getattr(fi, "last_price", None)
+        pc = getattr(fi, "previous_close", None)
+        op = getattr(fi, "open", None)
+        hi = getattr(fi, "day_high", None)
+        lo = getattr(fi, "day_low", None)
+
+        def _norm_uk(v):
+            if v is None or pd.isna(v):
+                return None
+            fv = float(v)
+            if not np.isfinite(fv) or fv <= 0:
+                return None
+            if es_uk_flag and precio_ref > 0 and abs((fv / 100.0) - precio_ref) < abs(fv - precio_ref):
+                return fv / 100.0
+            return fv
+
+        lp_n = _norm_uk(lp)
+        pc_n = _norm_uk(pc)
+        if lp_n is not None:
+            out["price"] = lp_n
+            if pc_n is not None and pc_n > 0:
+                out["prev"] = pc_n
+                out["cbo"] = lp_n - pc_n
+                out["pct"] = ((lp_n - pc_n) / pc_n) * 100.0
+            out["open"] = _norm_uk(op)
+            out["high"] = _norm_uk(hi)
+            out["low"] = _norm_uk(lo)
+            out["hora"] = datetime.now(ZoneInfo("Europe/Madrid")).strftime("%H:%M:%S")
+    except Exception:
+        pass
+    return out
+
+
+@st.cache_data(ttl=12, show_spinner=False)
+def descargar_precios_vivos_lote(tickers_tuple: tuple) -> dict:
+    """Descarga intradía en 1 solo lote (period='5d') solo para las bolsas abiertas/extendidas."""
+    if not tickers_tuple:
+        return {}
+    tks = list(tickers_tuple)
+    res = {}
+    try:
+        df5 = yf.download(
+            tickers=tks,
+            period="5d",
+            interval="1d",
+            group_by="ticker",
+            auto_adjust=False,
+            progress=False,
+            threads=True,
+        )
+        if df5 is None or df5.empty:
+            return {}
+        es_unico = len(tks) == 1
+        for tk in tks:
+            try:
+                sub = df5 if es_unico else (df5[tk] if tk in df5.columns.get_level_values(0) else None)
+                if sub is None or sub.empty or "Close" not in sub.columns:
+                    continue
+                c = sub["Close"].dropna()
+                if c.empty:
+                    continue
+                ult = float(c.iloc[-1])
+                prev = float(c.iloc[-2]) if len(c) >= 2 else ult
+                cbo = ult - prev
+                pct = (cbo / prev * 100.0) if prev > 0 else 0.0
+                res[tk] = (ult, cbo, pct)
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return res
+
+
 @st.cache_data(ttl=300, show_spinner=False)
 def cargar_datos_grafico_tv(ticker_symbol: str):
     t = yf.Ticker(ticker_symbol)
@@ -751,6 +830,8 @@ with tb7:
     if st.button("🔄", use_container_width=True, help="Actualizar cotizaciones en vivo"):
         cargar_datos_grafico_tv.clear()
         cargar_cotizaciones_watchlist.clear()
+        obtener_tick_vivo_activo.clear()
+        descargar_precios_vivos_lote.clear()
         st.rerun()
 
 # Fila de indicadores activables (como el menú Indicadores de TradingView)
@@ -869,7 +950,22 @@ with col_right:
             key="tv_orden_wl",
         )
 
-    solo_abierta = st.checkbox("🟢 Solo bolsa abierta", value=False, key="tv_solo_abierta")
+    wf_chk1, wf_chk2 = st.columns([1.2, 1.0])
+    with wf_chk1:
+        solo_abierta = st.checkbox("🟢 Solo bolsa abierta", value=False, key="tv_solo_abierta")
+    with wf_chk2:
+        _mapa_freq_tv = {"🔴 5s": 5, "🔴 10s": 10, "🔴 20s": 20, "🔴 60s": 60, "⏸️ Off": None}
+        freq_vivo_lbl = st.selectbox(
+            "Directo",
+            list(_mapa_freq_tv.keys()),
+            index=1,
+            label_visibility="collapsed",
+            key="tv_freq_vivo",
+            help="Frecuencia de actualización en vivo (empresa actual al ritmo elegido; lista de seguimiento mínimo 15s para evitar bloqueos de Yahoo)",
+        )
+    _run_every_tv = _mapa_freq_tv.get(freq_vivo_lbl)
+    modo_vivo_tv = _run_every_tv is not None
+    _run_every_wl = max(15, _run_every_tv) if modo_vivo_tv else None
 
     # Botón rápido para añadir el ticker actual a la lista si no está en watchlist.txt
     if ticker_activo not in watchlist_tickers:
@@ -879,12 +975,19 @@ with col_right:
                 cargar_cotizaciones_watchlist.clear()
                 st.rerun()
 
-    df_wl = cargar_cotizaciones_watchlist(tuple(watchlist_tickers), años_weiss)
-    if not df_wl.empty:
-        df_wl = df_wl.copy()
+    df_wl_base = cargar_cotizaciones_watchlist(tuple(watchlist_tickers), años_weiss)
+
+    @st.fragment(run_every=_run_every_wl)
+    def _render_watchlist_viva():
+        if df_wl_base.empty:
+            st.caption("No se pudieron cargar las cotizaciones de la lista.")
+            return
+
+        df_wl = df_wl_base.copy()
         df_wl["_pais"] = df_wl["Ticker"].apply(pais_por_ticker)
-        df_wl["_mkt_cod"] = df_wl["Ticker"].apply(lambda t: estado_mercado_ticker(t)["codigo"])
-        df_wl["_mkt_ico"] = df_wl["Ticker"].apply(lambda t: estado_mercado_ticker(t)["icono"])
+        _est_mkts = df_wl["Ticker"].apply(estado_mercado_ticker)
+        df_wl["_mkt_cod"] = _est_mkts.apply(lambda d: d["codigo"])
+        df_wl["_mkt_ico"] = _est_mkts.apply(lambda d: d["icono"])
 
         def _resolver_prio_wl(row_wl):
             tk_u = str(row_wl["Ticker"]).strip().upper()
@@ -906,7 +1009,23 @@ with col_right:
         if solo_abierta:
             df_wl = df_wl[df_wl["_mkt_cod"] == "OPEN"]
 
-        # Ordenar según selección (Weiss ahora ordena por prioridad real: 👑 → ⭐ → 🟢 → 🔵 → 🟡 → ⚠️ → ⚪ → 🔴)
+        # Actualizar precios intradía en vivo solo para las bolsas abiertas / pre-post visibles
+        n_vivos_upd = 0
+        if modo_vivo_tv and not df_wl.empty:
+            tks_activos_wl = tuple(sorted(df_wl[df_wl["_mkt_cod"].isin(["OPEN", "EXTENDED"])]["Ticker"].tolist()))
+            if tks_activos_wl:
+                vivos_map = descargar_precios_vivos_lote(tks_activos_wl)
+                if vivos_map:
+                    for idx_r, row_r in df_wl.iterrows():
+                        tk_r = row_r["Ticker"]
+                        if tk_r in vivos_map:
+                            u_v, c_v, p_v = vivos_map[tk_r]
+                            df_wl.at[idx_r, "Última"] = u_v
+                            df_wl.at[idx_r, "Cbo"] = c_v
+                            df_wl.at[idx_r, "Cambio%"] = p_v
+                            n_vivos_upd += 1
+
+        # Ordenar según selección (Weiss ordena por prioridad real: 👑 → ⭐ → 🟢 → 🔵 → 🟡 → ⚠️ → ⚪ → 🔴)
         if orden_wl == "Orden: Weiss":
             df_wl = df_wl.sort_values(by=["_prio_ord", "Ticker"], ascending=[True, True])
         elif orden_wl == "Orden: País":
@@ -918,59 +1037,72 @@ with col_right:
                 st.info("No hay empresas con la bolsa abierta ahora mismo para este filtro.")
             else:
                 st.info("No hay empresas en este filtro.")
+            return
+
+        df_wl_disp = pd.DataFrame(
+            {
+                "Símbolo": [f"{r['_prio_ico']} {r['Ticker']} {r['_mkt_ico']}" for _, r in df_wl.iterrows()],
+                "Última": df_wl["Última"].apply(lambda x: f_num(x, 2)),
+                "Cbo": df_wl["Cbo"].apply(lambda x: f_num(x, 2, signo_pos=True)),
+                "Cambio%": df_wl["Cambio%"].apply(lambda x: f_num(x, 2, "%", signo_pos=True)),
+            }
+        )
+        colores_prio_lista = df_wl["_prio_col"].tolist()
+
+        def _estilizar_fila_wl(row):
+            idx_r = row.name
+            col_p = colores_prio_lista[idx_r] if idx_r < len(colores_prio_lista) else "#d1d4dc"
+            st_sym = f"color: {col_p}; font-weight: 800; background-color: #131722;"
+            st_base = "color: #d1d4dc; background-color: #131722;"
+
+            def _st_cbo(val_s):
+                s = str(val_s)
+                if s.startswith("+"):
+                    return "color: #26a69a; font-weight: 600; background-color: #131722;"
+                if s.startswith("-"):
+                    return "color: #ef5350; font-weight: 600; background-color: #131722;"
+                return st_base
+
+            return [st_sym, st_base, _st_cbo(row["Cbo"]), _st_cbo(row["Cambio%"])]
+
+        styled_wl = (
+            df_wl_disp.style
+            .apply(_estilizar_fila_wl, axis=1)
+            .set_properties(**{"border-color": "#2a2e39"})
+        )
+
+        sel_ev = st.dataframe(
+            styled_wl,
+            use_container_width=True,
+            hide_index=True,
+            height=330,
+            on_select="rerun",
+            selection_mode="single-row",
+            key="tv_watchlist_table",
+        )
+        if modo_vivo_tv:
+            hora_wl = datetime.now(ZoneInfo("Europe/Madrid")).strftime("%H:%M:%S")
+            txt_live_wl = (
+                f"🟢 Directo ({n_vivos_upd} activas · lista {_run_every_wl}s / activo {_run_every_tv}s) · {hora_wl}"
+                if n_vivos_upd > 0
+                else f"⚫ Bolsas cerradas · {hora_wl}"
+            )
+            st.markdown(
+                f"<div style='font-size:0.68rem; color:#868993; text-align:right; margin:-10px 2px 4px 0;'>{txt_live_wl}</div>",
+                unsafe_allow_html=True,
+            )
+
+        if sel_ev and sel_ev.selection and sel_ev.selection.rows:
+            chosen_tk = df_wl.iloc[sel_ev.selection.rows[0]]["Ticker"]
+            if chosen_tk != st.session_state.get("tv_last_wl_selected"):
+                st.session_state["tv_last_wl_selected"] = chosen_tk
+                if chosen_tk != st.session_state["ticker_activo"]:
+                    st.session_state["ticker_activo"] = chosen_tk
+                    st.rerun(scope="app")
         else:
-            df_wl_disp = pd.DataFrame(
-                {
-                    "Símbolo": [f"{r['_prio_ico']} {r['Ticker']} {r['_mkt_ico']}" for _, r in df_wl.iterrows()],
-                    "Última": df_wl["Última"].apply(lambda x: f_num(x, 2)),
-                    "Cbo": df_wl["Cbo"].apply(lambda x: f_num(x, 2, signo_pos=True)),
-                    "Cambio%": df_wl["Cambio%"].apply(lambda x: f_num(x, 2, "%", signo_pos=True)),
-                }
-            )
-            colores_prio_lista = df_wl["_prio_col"].tolist()
+            st.session_state["tv_last_wl_selected"] = None
 
-            def _estilizar_fila_wl(row):
-                idx_r = row.name
-                col_p = colores_prio_lista[idx_r] if idx_r < len(colores_prio_lista) else "#d1d4dc"
-                st_sym = f"color: {col_p}; font-weight: 800; background-color: #131722;"
-                st_base = "color: #d1d4dc; background-color: #131722;"
-
-                def _st_cbo(val_s):
-                    s = str(val_s)
-                    if s.startswith("+"):
-                        return "color: #26a69a; font-weight: 600; background-color: #131722;"
-                    if s.startswith("-"):
-                        return "color: #ef5350; font-weight: 600; background-color: #131722;"
-                    return st_base
-
-                return [st_sym, st_base, _st_cbo(row["Cbo"]), _st_cbo(row["Cambio%"])]
-
-            styled_wl = (
-                df_wl_disp.style
-                .apply(_estilizar_fila_wl, axis=1)
-                .set_properties(**{"border-color": "#2a2e39"})
-            )
-
-            sel_ev = st.dataframe(
-                styled_wl,
-                use_container_width=True,
-                hide_index=True,
-                height=330,
-                on_select="rerun",
-                selection_mode="single-row",
-                key="tv_watchlist_table",
-            )
-            if sel_ev and sel_ev.selection and sel_ev.selection.rows:
-                chosen_tk = df_wl.iloc[sel_ev.selection.rows[0]]["Ticker"]
-                if chosen_tk != st.session_state.get("tv_last_wl_selected"):
-                    st.session_state["tv_last_wl_selected"] = chosen_tk
-                    if chosen_tk != st.session_state["ticker_activo"]:
-                        st.session_state["ticker_activo"] = chosen_tk
-                        st.rerun()
-            else:
-                st.session_state["tv_last_wl_selected"] = None
-    else:
-        st.caption("No se pudieron cargar las cotizaciones de la lista.")
+    _render_watchlist_viva()
 
     with st.expander("✏️ Editar lista", expanded=False):
         wl_txt = st.text_area("Tickers (coma):", value=", ".join(watchlist_tickers), height=70, label_visibility="collapsed")
@@ -1191,28 +1323,42 @@ with col_chart:
             pass
 
     logo_tv_top = _html_logo_empresa_tv(ticker_activo, info.get("website", ""), size=28)
-    st.markdown(
-        f"""
-        <div class="tv-topbar notranslate" translate="no">
-            <div style="display:flex; align-items:center; flex-wrap:wrap; gap:8px;">
-                {logo_tv_top}
-                <span class="tv-symbol-title">{nombre_emp}</span>
-                <span style="color:#868993; font-size:0.86rem;">· {intervalo} · {exchange}</span>
-                <span class="tv-pill" style="background:{est_mkt['bg']}; color:{est_mkt['color']}; font-size:0.72rem;">{est_mkt['icono']} {est_mkt['texto']}</span>
-                <span style="color:{col_cbo}; font-weight:700; font-size:0.95rem;">
-                    {f_num(precio_actual, 2)} {currency} ({f_num(cambio_dia, 2, signo_pos=True)} / {f_num(cambio_pct, 2, '%', True)})
-                </span>
+
+    @st.fragment(run_every=_run_every_tv)
+    def _render_topbar_vivo():
+        _tk_v = obtener_tick_vivo_activo(ticker_activo, es_uk, precio_actual) if modo_vivo_tv else {}
+        _p_v = _tk_v.get("price", precio_actual)
+        _cbo_v = _tk_v.get("cbo", cambio_dia)
+        _pct_v = _tk_v.get("pct", cambio_pct)
+        _op_v = _tk_v.get("open") or float(ult_row["Open"])
+        _hi_v = _tk_v.get("high") or float(ult_row["High"])
+        _lo_v = _tk_v.get("low") or float(ult_row["Low"])
+        _col_v = "#26a69a" if _cbo_v >= 0 else "#ef5350"
+        _est_m_v = estado_mercado_ticker(ticker_activo, info.get("marketState"))
+        st.markdown(
+            f"""
+            <div class="tv-topbar notranslate" translate="no">
+                <div style="display:flex; align-items:center; flex-wrap:wrap; gap:8px;">
+                    {logo_tv_top}
+                    <span class="tv-symbol-title">{nombre_emp}</span>
+                    <span style="color:#868993; font-size:0.86rem;">· {intervalo} · {exchange}</span>
+                    <span class="tv-pill" style="background:{_est_m_v['bg']}; color:{_est_m_v['color']}; font-size:0.72rem;">{_est_m_v['icono']} {_est_m_v['texto']}</span>
+                    <span style="color:{_col_v}; font-weight:700; font-size:0.95rem;">
+                        {f_num(_p_v, 2)} {currency} ({f_num(_cbo_v, 2, signo_pos=True)} / {f_num(_pct_v, 2, '%', True)})
+                    </span>
+                </div>
+                <div class="tv-ohlc-line">
+                    O <span style="color:{_col_v};">{f_num(_op_v, 2)}</span> &nbsp;
+                    H <span style="color:{_col_v};">{f_num(_hi_v, 2)}</span> &nbsp;
+                    L <span style="color:{_col_v};">{f_num(_lo_v, 2)}</span> &nbsp;
+                    C <span style="color:{_col_v};">{f_num(_p_v, 2)}</span>
+                </div>
             </div>
-            <div class="tv-ohlc-line">
-                O <span style="color:{col_cbo};">{f_num(ult_row['Open'], 2)}</span> &nbsp;
-                H <span style="color:{col_cbo};">{f_num(ult_row['High'], 2)}</span> &nbsp;
-                L <span style="color:{col_cbo};">{f_num(ult_row['Low'], 2)}</span> &nbsp;
-                C <span style="color:{col_cbo};">{f_num(ult_row['Close'], 2)}</span>
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+            """,
+            unsafe_allow_html=True,
+        )
+
+    _render_topbar_vivo()
 
     # Tira de leyenda de indicadores (exactamente como las líneas superiores de TradingView)
     ind_parts = []
@@ -1623,6 +1769,7 @@ with col_chart:
         range=[ay_range_lo, ay_range_hi],
         gridcolor="rgba(42, 46, 57, 0.55)",
         zeroline=False,
+        hoverformat=".2f",
         tickfont=dict(color="#868993", size=11),
         showspikes=True,
         spikemode="across",
@@ -1634,6 +1781,7 @@ with col_chart:
         range=[fecha_zoom_ini, fecha_zoom_fin],
         gridcolor="rgba(42, 46, 57, 0.55)",
         zeroline=False,
+        hoverformat=".2f",
         tickfont=dict(color="#868993", size=11),
         showspikes=True,
         spikemode="across",
@@ -1832,30 +1980,43 @@ with col_right:
         est_lbl, est_bg, est_fg = _est_rad_s, _bg_r, _fg_r
 
     logo_tv_card = _html_logo_empresa_tv(ticker_activo, info.get("website", ""), size=30)
-    st.markdown(
-        f"""
-        <div class="tv-panel notranslate" translate="no">
-            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:4px;">
-                <div style="display:flex; align-items:center; gap:8px;">
-                    {logo_tv_card}
-                    <span style="font-size:1.10rem; font-weight:800; color:{est_fg};">{ticker_activo}</span>
+
+    @st.fragment(run_every=_run_every_tv)
+    def _render_ficha_precio_viva():
+        _tk_c = obtener_tick_vivo_activo(ticker_activo, es_uk, precio_actual) if modo_vivo_tv else {}
+        _p_c = _tk_c.get("price", precio_actual)
+        _cbo_c = _tk_c.get("cbo", cambio_dia)
+        _pct_c = _tk_c.get("pct", cambio_pct)
+        _col_c = "#26a69a" if _cbo_c >= 0 else "#ef5350"
+        _est_m_c = estado_mercado_ticker(ticker_activo, info.get("marketState"))
+        _hora_c = _tk_c.get("hora") or datetime.now(ZoneInfo("Europe/Madrid")).strftime("%H:%M:%S")
+        _etiq_f = "Directo" if (modo_vivo_tv and _est_m_c["codigo"] in ("OPEN", "EXTENDED")) else f"Cierre: {hist_full.index[-1].strftime('%d/%m/%Y')}"
+        st.markdown(
+            f"""
+            <div class="tv-panel notranslate" translate="no">
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:4px;">
+                    <div style="display:flex; align-items:center; gap:8px;">
+                        {logo_tv_card}
+                        <span style="font-size:1.10rem; font-weight:800; color:{est_fg};">{ticker_activo}</span>
+                    </div>
+                    <span class="tv-pill" style="background:{est_bg}; color:{est_fg};">{est_lbl}</span>
                 </div>
-                <span class="tv-pill" style="background:{est_bg}; color:{est_fg};">{est_lbl}</span>
+                <div style="font-size:0.78rem; color:#868993; margin-bottom:8px;">{nombre_emp} · {exchange}</div>
+                <div style="display:flex; align-items:baseline; gap:8px; margin-bottom:4px;">
+                    <span class="tv-price-big">{f_num(_p_c, 2)}</span>
+                    <span style="font-size:0.82rem; color:#868993;">{currency}</span>
+                    <span style="font-size:0.88rem; font-weight:700; color:{_col_c};">{f_num(_cbo_c, 2, signo_pos=True)} ({f_num(_pct_c, 2, '%', True)})</span>
+                </div>
+                <div style="font-size:0.73rem; color:#6b7280; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:4px;">
+                    <span>{_etiq_f} · {_hora_c}</span>
+                    <span style="color:{_est_m_c['color']}; font-weight:700;">{_est_m_c['icono']} {_est_m_c['texto']}</span>
+                </div>
             </div>
-            <div style="font-size:0.78rem; color:#868993; margin-bottom:8px;">{nombre_emp} · {exchange}</div>
-            <div style="display:flex; align-items:baseline; gap:8px; margin-bottom:4px;">
-                <span class="tv-price-big">{f_num(precio_actual, 2)}</span>
-                <span style="font-size:0.82rem; color:#868993;">{currency}</span>
-                <span style="font-size:0.88rem; font-weight:700; color:{col_cbo};">{f_num(cambio_dia, 2, signo_pos=True)} ({f_num(cambio_pct, 2, '%', True)})</span>
-            </div>
-            <div style="font-size:0.73rem; color:#6b7280; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:4px;">
-                <span>Cierre: {hist_full.index[-1].strftime('%d/%m/%Y')} · {ahora_mad.strftime('%H:%M')}h</span>
-                <span style="color:{est_mkt['color']}; font-weight:700;">{est_mkt['icono']} {est_mkt['texto']}</span>
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+            """,
+            unsafe_allow_html=True,
+        )
+
+    _render_ficha_precio_viva()
 
     if tiene_weiss:
         st.markdown(
@@ -2413,7 +2574,7 @@ with col_right:
             <div class="tv-row"><span class="tv-row-lbl">Número Chowder</span><span class="tv-row-val" style="color:{c_chow};">{txt_chow}</span></div>
             {fila_rat_html}
             <div class="tv-row"><span class="tv-row-lbl">Dividendo anual</span><span class="tv-row-val">{_txt_div_tv}</span></div>
-            <div class="tv-row"><span class="tv-row-lbl">Importe último div.</span><span class="tv-row-val">{f_num(ult_div_real, 3, sym) if ult_div_real > 0 else 'N/D'}</span></div>
+            <div class="tv-row"><span class="tv-row-lbl">Importe último div.</span><span class="tv-row-val">{f_num(ult_div_real, 2, sym) if ult_div_real > 0 else 'N/D'}</span></div>
             <div class="tv-row"><span class="tv-row-lbl">Fecha ex-dividendo</span><span class="tv-row-val">{ex_div_str}</span></div>
             <div class="tv-row"><span class="tv-row-lbl">Fecha de pago</span><span class="tv-row-val">{pay_div_str}</span></div>
         </div>
@@ -2650,7 +2811,7 @@ with col_right:
             with mk2:
                 st.markdown(f"<div class='tv-panel' style='padding:10px 14px;'><div style='color:#868993; font-size:0.78rem;'>Última fecha de pago</div><div style='color:#fff; font-size:1.25rem; font-weight:800; margin-top:3px;'>{_fmt_f_es(pay_div_dt_obj)}</div></div>", unsafe_allow_html=True)
             with mk3:
-                st.markdown(f"<div class='tv-panel' style='padding:10px 14px;'><div style='color:#868993; font-size:0.78rem;'>Importe del último dividendo</div><div style='color:#fff; font-size:1.25rem; font-weight:800; margin-top:3px;'>{f_num(ult_div_real, 3)} <span style='font-size:0.82rem; color:#868993;'>{currency}</span></div></div>", unsafe_allow_html=True)
+                st.markdown(f"<div class='tv-panel' style='padding:10px 14px;'><div style='color:#868993; font-size:0.78rem;'>Importe del último dividendo</div><div style='color:#fff; font-size:1.25rem; font-weight:800; margin-top:3px;'>{f_num(ult_div_real, 2)} <span style='font-size:0.82rem; color:#868993;'>{currency}</span></div></div>", unsafe_allow_html=True)
             with mk4:
                 st.markdown(f"<div class='tv-panel' style='padding:10px 14px;'><div style='color:#868993; font-size:0.78rem;'>Rentabilidad por dividendo TTM</div><div style='color:#38bdf8; font-size:1.25rem; font-weight:800; margin-top:3px;'>{f_num(yield_actual, 2, '%') if tiene_weiss else 'N/D'}</div></div>", unsafe_allow_html=True)
 
@@ -2703,7 +2864,7 @@ with col_right:
                     text=[f_num(v, 2) for v in dpa_vals],
                     textposition="outside",
                     textfont=dict(color="#cbd5e1", size=10.5),
-                    hovertemplate=f"<b>%{{customdata}}</b><br>DPA: %{{y:.3f}} {currency}<extra></extra>",
+                    hovertemplate=f"<b>%{{customdata}}</b><br>DPA: %{{y:.2f}} {currency}<extra></extra>",
                 ),
                 row=1, col=1, secondary_y=True,
             )
@@ -2813,7 +2974,7 @@ with col_right:
                 hist_rows.append({
                     "Fecha exdividendo": _fmt_f_es(dt_ex),
                     "Fecha de pago (est.)": _fmt_f_es(dt_pay),
-                    "Cantidad": f_num(float(cant_v), 3, f" {currency}"),
+                    "Cantidad": f_num(float(cant_v), 2, f" {currency}"),
                     "Var. YoY": var_txt,
                     "Frecuencia": freq_txt,
                 })

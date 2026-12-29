@@ -15,9 +15,14 @@ _ROOT_DIR_C = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT_DIR_C not in sys.path:
     sys.path.insert(0, _ROOT_DIR_C)
 import cartera_utils
-if getattr(cartera_utils, "CARTERA_UTILS_VERSION", 0) < 7:
+if getattr(cartera_utils, "CARTERA_UTILS_VERSION", 0) < 11:
     importlib.reload(cartera_utils)
-from cartera_utils import extraer_dividendos_broker, finalizar_y_deduplicar_divs
+from cartera_utils import (
+    extraer_dividendos_broker,
+    finalizar_y_deduplicar_divs,
+    leer_archivo_cartera as _leer_archivo_cartera_util,
+    normalizar_archivo_broker as _normalizar_archivo_broker_util,
+)
 
 warnings.filterwarnings('ignore')
 
@@ -78,7 +83,7 @@ def fmt_acciones(acc):
         acc_fl = float(acc)
         if acc_fl.is_integer():
             return f"{int(acc_fl)}"
-        return fmt_es(acc_fl, 4).rstrip('0').rstrip(',')
+        return fmt_es(acc_fl, 2).rstrip('0').rstrip(',')
     except Exception:
         return str(acc)
 
@@ -483,11 +488,19 @@ def normalizar_archivo_broker(df_raw: pd.DataFrame, etiqueta_origen: str = "arch
 
 
 df_divs_capturados = pd.DataFrame()
+hay_cartera_previa = isinstance(st.session_state.get("cartera_df_ops"), pd.DataFrame) and not st.session_state["cartera_df_ops"].empty
+sumar_a_existente = False
 
 if metodo_carga == "📂 Subir Archivo":
+    if hay_cartera_previa:
+        sumar_a_existente = st.checkbox(
+            f"➕ Sumar archivos subidos a la cartera ya cargada ({len(st.session_state['cartera_df_ops'])} operaciones)",
+            value=True,
+            key="cart_sumar_prev",
+        )
     archivos_subidos = st.file_uploader(
-        "Sube uno o varios historiales de cualquier bróker (CSV, XLSX o XLS — se extrae solo Fecha, Ticker/ISIN, Compra/Venta, Acciones y Precio)",
-        type=["csv", "xlsx", "xls"],
+        "Sube uno o varios historiales de cualquier bróker (CSV, XLSX, XLS u ODS — se extrae solo Fecha, Ticker/ISIN, Compra/Venta, Acciones y Precio)",
+        type=["csv", "xlsx", "xls", "xlsm", "ods"],
         accept_multiple_files=True,
     )
     if archivos_subidos:
@@ -495,20 +508,31 @@ if metodo_carga == "📂 Subir Archivo":
         dfs_divs = []
         for arch in archivos_subidos:
             try:
-                df_tmp = leer_archivo_cartera(arch)
+                df_tmp = _leer_archivo_cartera_util(arch)
                 if df_tmp is not None and not df_tmp.empty:
-                    df_n = normalizar_archivo_broker(df_tmp, etiqueta_origen=arch.name)
-                    if not df_n.empty:
-                        dfs_norm.append(df_n)
                     df_d_br = extraer_dividendos_broker(df_tmp)
-                    if not df_d_br.empty:
+                    tiene_divs_arch = (not df_d_br.empty)
+                    df_n = _normalizar_archivo_broker_util(df_tmp, etiqueta_origen=arch.name, key_prefix="cart_map")
+                    if not df_n.empty:
+                        df_n["Divs_En_Hoja"] = tiene_divs_arch
+                        dfs_norm.append(df_n)
+                    else:
+                        st.warning(f"⚠️ **{arch.name}** leído, pero no se detectaron filas válidas de Compra/Venta.")
+                    if tiene_divs_arch:
                         dfs_divs.append(df_d_br)
             except Exception as e:
                 st.error(f"Error al leer **{arch.name}**: {e}")
         if dfs_norm:
             df_ops = pd.concat(dfs_norm, ignore_index=True)
+            if sumar_a_existente and hay_cartera_previa:
+                df_prev = st.session_state["cartera_df_ops"].copy()
+                df_ops = pd.concat([df_prev, df_ops], ignore_index=True)
         if dfs_divs:
             df_divs_capturados = pd.concat(dfs_divs, ignore_index=True)
+            if sumar_a_existente and isinstance(st.session_state.get("cartera_df_divs_broker"), pd.DataFrame) and not st.session_state["cartera_df_divs_broker"].empty:
+                df_divs_capturados = pd.concat([st.session_state["cartera_df_divs_broker"], df_divs_capturados], ignore_index=True)
+        elif sumar_a_existente and isinstance(st.session_state.get("cartera_df_divs_broker"), pd.DataFrame) and not st.session_state["cartera_df_divs_broker"].empty:
+            df_divs_capturados = st.session_state["cartera_df_divs_broker"].copy()
 else:
     st.info("Pega directamente tu historial. Encabezados: Fecha, Ticker, Operacion, Acciones, Precio (admite comas europeas y tabuladores de Excel).")
     texto_csv = st.text_area(
@@ -593,8 +617,11 @@ if df_ops is not None and not df_ops.empty:
                             )
                     df_divs_capturados.loc[mask_d_isin, "Ticker"] = df_divs_capturados.loc[mask_d_isin, "_ISIN"].map(mapa_isin_tk).fillna(df_divs_capturados.loc[mask_d_isin, "Ticker"])
 
-        # 2) Reducir estrictamente a las 5 columnas imprescindibles y deduplicar entre archivos/brókers
-        df_ops = df_ops[["Fecha", "Ticker", "Operacion", "Acciones", "Precio"]].copy()
+        # 2) Reducir estrictamente a las 5 columnas imprescindibles (preservando Divs_En_Hoja si existe) y deduplicar entre archivos/brókers
+        _cols_keep = ["Fecha", "Ticker", "Operacion", "Acciones", "Precio"] + (["Divs_En_Hoja"] if "Divs_En_Hoja" in df_ops.columns else [])
+        df_ops = df_ops[_cols_keep].copy()
+        if "Divs_En_Hoja" in df_ops.columns:
+            df_ops["Divs_En_Hoja"] = df_ops["Divs_En_Hoja"].fillna(False).astype(bool)
         df_ops["Ticker"] = df_ops["Ticker"].astype(str).str.strip().str.upper()
         df_ops = df_ops[(df_ops["Ticker"] != "") & (df_ops["Ticker"] != "NAN") & (df_ops["Acciones"] > 0)]
 

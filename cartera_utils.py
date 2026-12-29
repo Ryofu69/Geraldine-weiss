@@ -1,13 +1,15 @@
 import io
 import json
 import os
+import xml.etree.ElementTree as ET
+import zipfile
 from datetime import datetime
 import numpy as np
 import pandas as pd
 import streamlit as st
 import yfinance as yf
 
-CARTERA_UTILS_VERSION = 7
+CARTERA_UTILS_VERSION = 11
 
 
 def retencion_origen_por_pais(ticker: str, country: str = "") -> float:
@@ -95,7 +97,7 @@ def fmt_acciones(acc):
         acc_fl = float(acc)
         if acc_fl.is_integer():
             return f"{int(acc_fl)}"
-        return fmt_es(acc_fl, 4).rstrip('0').rstrip(',')
+        return fmt_es(acc_fl, 2).rstrip('0').rstrip(',')
     except Exception:
         return str(acc)
 
@@ -216,12 +218,118 @@ def resolver_isin_a_ticker(isin: str, valor: str = "", mercado: str = "", divisa
 def parsear_fecha_mixta(serie: pd.Series) -> pd.Series:
     s = serie.astype(str).str.strip()
     es_iso = s.str.match(r"^\d{4}[-/]\d{1,2}[-/]\d{1,2}")
+    es_serial = s.str.match(r"^\d{5}(\.\d+)?$")
     res = pd.Series(pd.NaT, index=s.index, dtype="datetime64[ns]")
+    if es_serial.any():
+        nums = pd.to_numeric(s.loc[es_serial], errors="coerce")
+        valid_ser = nums.between(20000, 70000)
+        if valid_ser.any():
+            res.loc[valid_ser.index[valid_ser]] = pd.to_datetime(nums.loc[valid_ser], unit="D", origin="1899-12-30", errors="coerce")
     if es_iso.any():
         res.loc[es_iso] = pd.to_datetime(s.loc[es_iso], errors="coerce", dayfirst=False)
-    if (~es_iso).any():
-        res.loc[~es_iso] = pd.to_datetime(s.loc[~es_iso], errors="coerce", dayfirst=True)
+    resto = (~es_iso) & (~es_serial)
+    if resto.any():
+        res.loc[resto] = pd.to_datetime(s.loc[resto], errors="coerce", dayfirst=True)
     return res
+
+
+def _leer_ods_bytes(raw_bytes: bytes) -> pd.DataFrame | None:
+    """Lee la primera hoja con datos de un archivo .ods (LibreOffice Calc) sin dependencias externas."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+            xml_data = zf.read("content.xml")
+        root = ET.fromstring(xml_data)
+        ns = {
+            "table": "urn:oasis:names:tc:opendocument:xmlns:table:1.0",
+            "text": "urn:oasis:names:tc:opendocument:xmlns:text:1.0",
+            "office": "urn:oasis:names:tc:opendocument:xmlns:office:1.0",
+        }
+        for table in root.findall(".//table:table", ns):
+            filas = []
+            for row in table.findall("table:table-row", ns):
+                rep_r = int(row.attrib.get(f"{{{ns['table']}}}number-rows-repeated", "1"))
+                vals_fila = []
+                for cell in row.findall("table:table-cell", ns):
+                    rep_c = int(cell.attrib.get(f"{{{ns['table']}}}number-columns-repeated", "1"))
+                    val_type = cell.attrib.get(f"{{{ns['office']}}}value-type", "")
+                    if val_type == "date" and f"{{{ns['office']}}}date-value" in cell.attrib:
+                        v = cell.attrib[f"{{{ns['office']}}}date-value"]
+                    elif val_type in ("float", "currency", "percentage") and f"{{{ns['office']}}}value" in cell.attrib:
+                        v = cell.attrib[f"{{{ns['office']}}}value"]
+                    else:
+                        textos = ["".join(p.itertext()).strip() for p in cell.findall("text:p", ns)]
+                        v = " ".join(t for t in textos if t).strip()
+                    if rep_c > 50 and v == "":
+                        continue
+                    vals_fila.extend([v] * min(rep_c, 50))
+                while vals_fila and vals_fila[-1] == "":
+                    vals_fila.pop()
+                if any(x != "" for x in vals_fila):
+                    for _ in range(min(rep_r, 50)):
+                        filas.append(vals_fila)
+            if len(filas) >= 2:
+                max_c = max(len(r) for r in filas)
+                filas_pad = [r + [""] * (max_c - len(r)) for r in filas]
+                hdr = [c if c else f"Col_{i}" for i, c in enumerate(filas_pad[0])]
+                return pd.DataFrame(filas_pad[1:], columns=hdr)
+    except Exception:
+        return None
+    return None
+
+
+def _leer_xlsx_xml_fallback(raw_bytes: bytes) -> pd.DataFrame | None:
+    """Respaldo directo XML para .xlsx/.xlsm si openpyxl falla por estilos o dibujos corruptos."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+            shared = []
+            if "xl/sharedStrings.xml" in zf.namelist():
+                sr = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+                for si in sr:
+                    shared.append("".join(si.itertext()))
+            sheets = sorted([n for n in zf.namelist() if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")])
+            if not sheets:
+                return None
+            sh_root = ET.fromstring(zf.read(sheets[0]))
+            ns_m = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+            filas_dict = []
+            max_col = 0
+
+            def _col_idx(ref_str: str) -> int:
+                letters = "".join(ch for ch in ref_str if ch.isalpha()).upper()
+                idx = 0
+                for ch in letters:
+                    idx = idx * 26 + (ord(ch) - ord("A") + 1)
+                return max(idx - 1, 0)
+
+            for r_el in sh_root.findall(".//m:sheetData/m:row", ns_m):
+                row_map = {}
+                for c_el in r_el.findall("m:c", ns_m):
+                    ref = c_el.attrib.get("r", "")
+                    ci = _col_idx(ref) if ref else len(row_map)
+                    t_attr = c_el.attrib.get("t", "")
+                    v_el = c_el.find("m:v", ns_m)
+                    is_el = c_el.find("m:is", ns_m)
+                    val = ""
+                    if t_attr == "s" and v_el is not None and v_el.text is not None:
+                        si_i = int(v_el.text)
+                        val = shared[si_i] if 0 <= si_i < len(shared) else ""
+                    elif t_attr == "inlineStr" and is_el is not None:
+                        val = "".join(is_el.itertext())
+                    elif v_el is not None and v_el.text is not None:
+                        val = v_el.text
+                    if str(val).strip() != "":
+                        row_map[ci] = str(val).strip()
+                        if ci + 1 > max_col:
+                            max_col = ci + 1
+                if row_map:
+                    filas_dict.append(row_map)
+            if len(filas_dict) >= 2 and max_col > 0:
+                mat = [[rm.get(j, "") for j in range(max_col)] for rm in filas_dict]
+                hdr = [c if c else f"Col_{i}" for i, c in enumerate(mat[0])]
+                return pd.DataFrame(mat[1:], columns=hdr)
+    except Exception:
+        return None
+    return None
 
 
 def aplanar_columnas_df(df_leido: pd.DataFrame) -> pd.DataFrame:
@@ -252,18 +360,37 @@ def aplanar_columnas_df(df_leido: pd.DataFrame) -> pd.DataFrame:
 
 
 def leer_archivo_cartera(archivo):
-    """Lee CSV, XLSX o XLS (binario xlrd, tabla HTML disfrazada de .xls o texto delimitado)."""
+    """Lee CSV, XLSX, XLSM, ODS o XLS (binario xlrd, tabla HTML disfrazada de .xls, XML directo o texto delimitado)."""
     nombre = archivo.name.lower()
     raw_bytes = archivo.getvalue()
     df_leido = None
 
-    if nombre.endswith(".xlsx"):
-        df_leido = pd.read_excel(io.BytesIO(raw_bytes), engine="openpyxl", dtype=str)
+    if nombre.endswith((".xlsx", ".xlsm")):
+        try:
+            df_leido = pd.read_excel(io.BytesIO(raw_bytes), engine="openpyxl", dtype=str)
+        except Exception:
+            df_leido = None
+        if df_leido is None or df_leido.empty:
+            df_leido = _leer_xlsx_xml_fallback(raw_bytes)
+    elif nombre.endswith(".ods"):
+        try:
+            df_leido = pd.read_excel(io.BytesIO(raw_bytes), engine="odf", dtype=str)
+        except Exception:
+            df_leido = None
+        if df_leido is None or df_leido.empty:
+            df_leido = _leer_ods_bytes(raw_bytes)
     elif nombre.endswith(".xls"):
         try:
             df_leido = pd.read_excel(io.BytesIO(raw_bytes), engine="xlrd", dtype=str)
         except Exception:
             df_leido = None
+        if df_leido is None or df_leido.empty:
+            try:
+                df_leido = pd.read_excel(io.BytesIO(raw_bytes), engine="openpyxl", dtype=str)
+            except Exception:
+                df_leido = None
+        if df_leido is None or df_leido.empty:
+            df_leido = _leer_xlsx_xml_fallback(raw_bytes)
         if df_leido is None or df_leido.empty:
             for enc in ("utf-8", "latin-1", "cp1252"):
                 try:
@@ -291,6 +418,7 @@ def leer_archivo_cartera(archivo):
     if df_leido is None or df_leido.empty:
         raise ValueError(f"No se pudo interpretar la tabla dentro de {archivo.name}.")
 
+    df_leido = df_leido.dropna(how="all").dropna(axis=1, how="all").reset_index(drop=True)
     df_leido = aplanar_columnas_df(df_leido)
 
     palabras_clave = (
@@ -413,8 +541,8 @@ def normalizar_archivo_broker(df_raw: pd.DataFrame, etiqueta_origen: str = "arch
             regex=True,
             na=False,
         )
-        es_compra = (~es_excluida) & op_txt.str.contains(r"\b(?:COMPRA|BUY|MARKET BUY|LIMIT BUY)\b", regex=True, na=False)
-        es_venta = (~es_excluida) & op_txt.str.contains(r"\b(?:VENTA|SELL|MARKET SELL|LIMIT SELL)\b", regex=True, na=False)
+        es_compra = (~es_excluida) & op_txt.str.contains(r"\b(?:COMPRAS?|BUY|MARKET BUY|LIMIT BUY)\b", regex=True, na=False)
+        es_venta = (~es_excluida) & op_txt.str.contains(r"\b(?:VENTAS?|SELL|MARKET SELL|LIMIT SELL)\b", regex=True, na=False)
         oper_norm = pd.Series("", index=df.index, dtype=str)
         oper_norm.loc[es_compra] = "Compra"
         oper_norm.loc[es_venta] = "Venta"
@@ -444,12 +572,16 @@ def normalizar_archivo_broker(df_raw: pd.DataFrame, etiqueta_origen: str = "arch
 
 
 def finalizar_y_deduplicar_ops(df_ops: pd.DataFrame) -> tuple[pd.DataFrame, int]:
-    """Limpia a las 5 columnas esenciales y deduplica operaciones repetidas."""
-    df = df_ops[["Fecha", "Ticker", "Operacion", "Acciones", "Precio"]].copy()
+    """Limpia a las 5 columnas esenciales (preservando Divs_En_Hoja si existe) y deduplica operaciones repetidas."""
+    cols_base = ["Fecha", "Ticker", "Operacion", "Acciones", "Precio"]
+    tiene_flag = "Divs_En_Hoja" in df_ops.columns
+    df = df_ops[cols_base + (["Divs_En_Hoja"] if tiene_flag else [])].copy()
     df["Fecha"] = pd.to_datetime(df["Fecha"], errors="coerce")
     df["Ticker"] = df["Ticker"].astype(str).str.strip().str.upper()
     df["Acciones"] = pd.to_numeric(df["Acciones"], errors="coerce")
     df["Precio"] = pd.to_numeric(df["Precio"], errors="coerce")
+    if tiene_flag:
+        df["Divs_En_Hoja"] = df["Divs_En_Hoja"].fillna(False).astype(bool)
     df = df.dropna(subset=["Fecha", "Ticker", "Operacion", "Acciones", "Precio"])
     df = df[(df["Ticker"] != "") & (df["Ticker"] != "NAN") & (df["Acciones"] > 0) & (df["Precio"] > 0)]
 
@@ -734,10 +866,13 @@ def descargar_benchmark(
     con_dividendos: bool = True,
 ) -> pd.Series:
     """
-    Descarga el benchmark elegido (S&P 500 o MSCI World) y lo convierte a la
+    Descarga el benchmark elegido (S&P 500, MSCI World, STOXX 600 o IBEX 35) y lo convierte a la
     divisa base de la cartera (EUR o USD) para que la comparativa incluya el efecto divisa.
     También respeta el modo Con dividendos (Total Return) vs Sin dividendos (Precio).
     """
+    if not nombre_bench or nombre_bench == "Sin índice":
+        return pd.Series(dtype=float)
+
     min_date = pd.Timestamp(min_date_iso) - pd.DateOffset(days=10)
     if nombre_bench == "S&P 500":
         # (ticker, divisa_nativa, auto_adjust)
@@ -745,6 +880,16 @@ def descargar_benchmark(
             candidatos = [("^SP500TR", "USD", True), ("SPY", "USD", True), ("^GSPC", "USD", False)]
         else:
             candidatos = [("^GSPC", "USD", False)]
+    elif nombre_bench == "STOXX 600":
+        if con_dividendos:
+            candidatos = [("EXSA.DE", "EUR", True), ("^STOXX", "EUR", False)]
+        else:
+            candidatos = [("^STOXX", "EUR", False), ("EXSA.DE", "EUR", False)]
+    elif nombre_bench == "IBEX 35":
+        if con_dividendos:
+            candidatos = [("BBVAI.MC", "EUR", True), ("LYXIB.MC", "EUR", True), ("^IBEX", "EUR", False)]
+        else:
+            candidatos = [("^IBEX", "EUR", False), ("BBVAI.MC", "EUR", False)]
     else:
         if con_dividendos:
             candidatos = [("URTH", "USD", True), ("IWDA.AS", "EUR", True)]
@@ -866,7 +1011,10 @@ def calcular_metricas_dashboard(
         divs_base[t] = divs_df[t] * s_conv
 
     # Recorrer operaciones cronológicamente: posiciones, coste medio, P/G realizadas de ventas y flujos diarios
+    has_div_flag = "Divs_En_Hoja" in df_v.columns
     sh_actual = {t: 0.0 for t in tickers_validos}
+    sh_con_hoja = {t: 0.0 for t in tickers_validos}
+    sh_sin_hoja = {t: 0.0 for t in tickers_validos}
     coste_base_actual = {t: 0.0 for t in tickers_validos}
     coste_orig_actual = {t: 0.0 for t in tickers_validos}
     pg_ventas_total = 0.0
@@ -878,7 +1026,11 @@ def calcular_metricas_dashboard(
         ops_por_dia.setdefault(f_d, []).append(row)
 
     shares_mat = np.zeros((len(rango), len(tickers_validos)), dtype=float)
+    shares_con_mat = np.zeros((len(rango), len(tickers_validos)), dtype=float)
+    shares_sin_mat = np.zeros((len(rango), len(tickers_validos)), dtype=float)
     t_idx = {t: i for i, t in enumerate(tickers_validos)}
+    coste_activo_diario = np.zeros(len(rango), dtype=float)
+    pg_ventas_acum_diario = np.zeros(len(rango), dtype=float)
     buys_cost_diario = np.zeros(len(rango), dtype=float)
     sells_proceeds_diario = np.zeros(len(rango), dtype=float)
     trade_pnl_intraday = np.zeros(len(rango), dtype=float)
@@ -890,6 +1042,7 @@ def calcular_metricas_dashboard(
                 op = row["Operacion"]
                 a = float(row["Acciones"])
                 p_orig = float(row["Precio"])
+                es_con_hoja = bool(row["Divs_En_Hoja"]) if has_div_flag else False
                 curr_t = dict_curr.get(t, "USD")
                 p_ref_orig = float(precios_df.at[dt, t])
                 # Ajuste seguro peniques GBp vs libras GBP
@@ -901,6 +1054,10 @@ def calcular_metricas_dashboard(
 
                 if op == "Compra":
                     sh_actual[t] += a
+                    if es_con_hoja:
+                        sh_con_hoja[t] += a
+                    else:
+                        sh_sin_hoja[t] += a
                     coste_orig_actual[t] += a * p_orig
                     coste_base_actual[t] += a * p_base
                     buys_cost_diario[i_d] += a * p_base
@@ -919,6 +1076,14 @@ def calcular_metricas_dashboard(
                     sells_proceeds_diario[i_d] += importe_venta_base
 
                     sh_actual[t] -= a_eff
+                    if es_con_hoja:
+                        q_v = min(a_eff, sh_con_hoja[t])
+                        sh_con_hoja[t] -= q_v
+                        sh_sin_hoja[t] = max(0.0, sh_sin_hoja[t] - (a_eff - q_v))
+                    else:
+                        q_v = min(a_eff, sh_sin_hoja[t])
+                        sh_sin_hoja[t] -= q_v
+                        sh_con_hoja[t] = max(0.0, sh_con_hoja[t] - (a_eff - q_v))
                     coste_base_actual[t] = max(0.0, coste_base_actual[t] - coste_vendido_base)
                     coste_orig_actual[t] = max(0.0, coste_orig_actual[t] - a_eff * pmp_orig)
 
@@ -937,9 +1102,15 @@ def calcular_metricas_dashboard(
 
         for t, idx_col in t_idx.items():
             shares_mat[i_d, idx_col] = sh_actual[t]
+            shares_con_mat[i_d, idx_col] = sh_con_hoja[t]
+            shares_sin_mat[i_d, idx_col] = sh_sin_hoja[t]
+        coste_activo_diario[i_d] = sum(coste_base_actual.values())
+        pg_ventas_acum_diario[i_d] = pg_ventas_total
 
     daily_shares = pd.DataFrame(shares_mat, index=rango, columns=tickers_validos)
     daily_shares_prev = daily_shares.shift(1).fillna(0.0)
+    daily_shares_con_prev = pd.DataFrame(shares_con_mat, index=rango, columns=tickers_validos).shift(1).fillna(0.0)
+    daily_shares_sin_prev = pd.DataFrame(shares_sin_mat, index=rango, columns=tickers_validos).shift(1).fillna(0.0)
     daily_value_series = (daily_shares * precios_base).sum(axis=1)
 
     # Factor neto por empresa (doble retención origen + destino o solo destino 19 %)
@@ -963,6 +1134,7 @@ def calcular_metricas_dashboard(
     pagos_ya_devengados_futuros = []
 
     tickers_con_div_real = set()
+    min_fecha_div_por_ticker = {}
     max_fecha_div_broker = None
     n_cobros_reales_usados = 0
     if isinstance(df_divs_broker, pd.DataFrame) and not df_divs_broker.empty:
@@ -973,6 +1145,7 @@ def calcular_metricas_dashboard(
             if not dfb.empty:
                 max_fecha_div_broker = dfb["Fecha"].max()
                 tickers_con_div_real = set(dfb["Ticker"].unique().tolist())
+                min_fecha_div_por_ticker = dfb.groupby("Ticker")["Fecha"].min().to_dict()
                 # Cachear serie de conversión para divisas presentes en dfb
                 conv_div_cache = {}
                 for _, r_db in dfb.iterrows():
@@ -1000,6 +1173,8 @@ def calcular_metricas_dashboard(
                     divs_gross_mat.at[dt_slot, t_b] += gross_val_b
                     n_cobros_reales_usados += 1
 
+    real_net_mat = divs_net_mat.copy()
+
     for t in tickers_validos:
         s_d_orig = divs_df[t]
         ex_dates = s_d_orig[s_d_orig > 1e-8]
@@ -1010,8 +1185,10 @@ def calcular_metricas_dashboard(
         ex_anunc = p_info.get("ex_dt")
         pay_anunc = p_info.get("pay_dt")
         nf_t = net_factor_ticker[t]
+        nf_doble_t = (1.0 - ret_origen_ticker[t]) * (1.0 - ret_destino)
         s_conv_t = conv_ticker[t]
         usa_real_t = (t in tickers_con_div_real) and (max_fecha_div_broker is not None)
+        min_f_t = min_fecha_div_por_ticker.get(t)
 
         for ex_dt, div_u_orig in ex_dates.items():
             sh_ex = float(daily_shares_prev.at[ex_dt, t])
@@ -1029,12 +1206,38 @@ def calcular_metricas_dashboard(
             net_val = gross_val * nf_t
 
             if pay_dt <= hoy_ts:
-                # Si esta empresa ya tiene cobros reales del bróker cubriendo hasta max_fecha_div_broker, no duplicar
-                if usa_real_t and pay_dt <= max_fecha_div_broker:
+                en_rango_real = (
+                    usa_real_t
+                    and min_f_t is not None
+                    and (min_f_t - pd.Timedelta(days=15)) <= pay_dt <= max_fecha_div_broker
+                )
+                sh_auto = sh_ex
+                if en_rango_real:
+                    if has_div_flag:
+                        # Acciones procedentes de archivos SIN dividendos (p. ej. La Caixa) SIEMPRE se calculan automáticamente;
+                        # las procedentes del bróker CON dividendos ya vienen en real_net_mat.
+                        sh_auto = float(daily_shares_sin_prev.at[ex_dt, t])
+                    else:
+                        # Respaldo si aún no se re-subió con Divs_En_Hoja: comprobar si el cobro real del bróker
+                        # solo cubre una parte de las acciones totales (segundo bróker sin dividendos apuntados).
+                        w_ini = max(rango[0], pay_dt - pd.Timedelta(days=30))
+                        w_fin = min(rango[-1], pay_dt + pd.Timedelta(days=30))
+                        real_net_win = float(real_net_mat[t].loc[w_ini:w_fin].sum())
+                        expected_net_doble = sh_ex * float(div_u_orig) * fx_pay * max(nf_doble_t, 0.1)
+                        if real_net_win <= 0.01:
+                            sh_auto = sh_ex
+                        elif expected_net_doble > 0.01 and real_net_win < expected_net_doble * 0.78:
+                            sh_cubiertas = sh_ex * (real_net_win / expected_net_doble)
+                            sh_auto = max(0.0, sh_ex - sh_cubiertas)
+                        else:
+                            sh_auto = 0.0
+                if sh_auto <= 0.001:
                     continue
+                g_add = sh_auto * float(div_u_orig) * fx_pay
+                n_add = g_add * nf_t
                 dt_slot = pay_dt if pay_dt in divs_gross_mat.index else divs_gross_mat.index[-1]
-                divs_gross_mat.at[dt_slot, t] += gross_val
-                divs_net_mat.at[dt_slot, t] += net_val
+                divs_gross_mat.at[dt_slot, t] += g_add
+                divs_net_mat.at[dt_slot, t] += n_add
             elif pay_dt <= fin_proy_ts and net_val > 0.01:
                 pagos_ya_devengados_futuros.append({
                     "Fecha": pay_dt,
@@ -1074,7 +1277,12 @@ def calcular_metricas_dashboard(
 
     df_twr = pd.DataFrame({
         "valor": daily_value_series.values,
+        "coste": coste_activo_diario,
+        "pg_ventas": pg_ventas_acum_diario,
+        "compras": buys_cost_diario,
+        "ventas": sells_proceeds_diario,
         "div_net": div_net_vals,
+        "div_net_acum": np.cumsum(div_net_vals),
         "r_sin_div": r_sin_div,
         "r_con_div": r_con_div,
     }, index=rango)
@@ -1146,6 +1354,8 @@ def calcular_metricas_dashboard(
         div_anual_neto_t = div_anual_bruto_t * nf_t
 
         pmc_base = cost_t / acc_t if acc_t > 0 else 0.0
+        pmc_orig = coste_orig_actual[t] / acc_t if acc_t > 0 else 0.0
+        curr_norm_t = "GBP" if curr_t == "GBp" else curr_t
         p_act_base = p_ult_orig * fx_t_hoy
         yoc_bruto_t = (fdiv_u_base / pmc_base * 100.0) if pmc_base > 0 else 0.0
         yld_bruto_t = (fdiv_u_base / p_act_base * 100.0) if p_act_base > 0 else 0.0
@@ -1162,7 +1372,10 @@ def calcular_metricas_dashboard(
             "Empresa": dict_name.get(t, t),
             "Acciones": acc_t,
             "PMC": pmc_base,
+            "PMC Orig": pmc_orig,
             "Precio": p_act_base,
+            "Precio Orig": p_ult_orig,
+            "Divisa Orig": curr_norm_t,
             "Hoy %": var_dia_pct,
             "Coste": cost_t,
             "Valor": val_t,
@@ -1433,9 +1646,14 @@ def calcular_ficha_empresa(
     p_base_s = p_orig_s * conv_s
     d_base_s = d_orig_s * conv_s
 
+    has_div_flag_f = "Divs_En_Hoja" in df_t.columns
     sh = 0.0
+    sh_con_f = 0.0
+    sh_sin_f = 0.0
     coste_b = 0.0
+    coste_o = 0.0
     pg_ventas_b = 0.0
+    curr_norm_f = "GBP" if curr_t == "GBp" else curr_t
     ops_por_dia = {}
     ops_tabla = []
 
@@ -1444,49 +1662,77 @@ def calcular_ficha_empresa(
         op = row["Operacion"]
         a = float(row["Acciones"])
         p_o = float(row["Precio"])
+        es_con_f = bool(row["Divs_En_Hoja"]) if has_div_flag_f else False
         p_ref = float(p_orig_s.at[dt]) if dt in p_orig_s.index else 0.0
         if curr_t == "GBp" and p_ref > 0 and p_o > p_ref * 20:
             p_o = p_o / 100.0
         p_b = p_o * float(conv_s.at[dt])
-        ops_por_dia.setdefault(dt, []).append((op, a, p_b))
+        ops_por_dia.setdefault(dt, []).append((op, a, p_b, p_o, es_con_f))
         ops_tabla.append({
             "Fecha": dt,
             "Tipo": op,
             "Acciones": a,
             "Precio": p_b,
+            "Precio Orig": p_o,
             "Importe": a * p_b,
+            "Importe Orig": a * p_o,
+            "Divisa Orig": curr_norm_f,
         })
 
     n = len(rango)
     sh_arr = np.zeros(n, dtype=float)
+    sh_sin_arr = np.zeros(n, dtype=float)
+    coste_arr = np.zeros(n, dtype=float)
+    pg_ventas_arr = np.zeros(n, dtype=float)
     buys_arr = np.zeros(n, dtype=float)
+    sells_arr = np.zeros(n, dtype=float)
     intraday_arr = np.zeros(n, dtype=float)
     fechas_compra = []
     fechas_venta = []
 
     for i_d, dt in enumerate(rango):
         if dt in ops_por_dia:
-            for op, a, p_b in ops_por_dia[dt]:
+            for op, a, p_b, p_o, es_con_f in ops_por_dia[dt]:
                 p_close_b = float(p_base_s.iat[i_d])
                 if op == "Compra":
                     sh += a
+                    if es_con_f:
+                        sh_con_f += a
+                    else:
+                        sh_sin_f += a
                     coste_b += a * p_b
+                    coste_o += a * p_o
                     buys_arr[i_d] += a * p_b
                     intraday_arr[i_d] += a * (p_close_b - p_b)
                     fechas_compra.append(dt)
                 elif op == "Venta" and sh > 0:
                     a_eff = min(a, sh)
                     pmp = coste_b / sh
+                    pmp_o = coste_o / sh
                     pg_ventas_b += a_eff * (p_b - pmp)
+                    sells_arr[i_d] += a_eff * p_b
                     p_prev_b = float(p_base_s.iat[i_d - 1]) if i_d > 0 else p_b
                     intraday_arr[i_d] += a_eff * (p_b - p_prev_b)
                     sh -= a_eff
+                    if es_con_f:
+                        q_v = min(a_eff, sh_con_f)
+                        sh_con_f -= q_v
+                        sh_sin_f = max(0.0, sh_sin_f - (a_eff - q_v))
+                    else:
+                        q_v = min(a_eff, sh_sin_f)
+                        sh_sin_f -= q_v
+                        sh_con_f = max(0.0, sh_con_f - (a_eff - q_v))
                     coste_b = max(0.0, coste_b - a_eff * pmp)
+                    coste_o = max(0.0, coste_o - a_eff * pmp_o)
                     fechas_venta.append(dt)
         sh_arr[i_d] = sh
+        sh_sin_arr[i_d] = sh_sin_f
+        coste_arr[i_d] = coste_b
+        pg_ventas_arr[i_d] = pg_ventas_b
 
     sh_s = pd.Series(sh_arr, index=rango)
     sh_prev = sh_s.shift(1).fillna(0.0)
+    sh_sin_prev_f = pd.Series(sh_sin_arr, index=rango).shift(1).fillna(0.0)
     val_s = sh_s * p_base_s
     v_prev = val_s.shift(1).fillna(0.0).values
     delta_p = np.concatenate([[0.0], np.diff(p_base_s.values)])
@@ -1505,6 +1751,7 @@ def calcular_ficha_empresa(
     div_net_s = pd.Series(0.0, index=rango)
     div_ret_s = pd.Series(0.0, index=rango)
 
+    min_fecha_broker_f = None
     max_fecha_broker_f = None
     usa_real_f = False
     if isinstance(df_divs_broker, pd.DataFrame) and not df_divs_broker.empty:
@@ -1513,6 +1760,7 @@ def calcular_ficha_empresa(
         dfb_t = dfb_all[dfb_all["Ticker"] == ticker].dropna(subset=["Fecha"])
         if not dfb_t.empty:
             usa_real_f = True
+            min_fecha_broker_f = dfb_t["Fecha"].min()
             max_fecha_broker_f = dfb_all["Fecha"].max()
             for _, r_db in dfb_t.iterrows():
                 dt_b = r_db["Fecha"]
@@ -1540,6 +1788,9 @@ def calcular_ficha_empresa(
                 div_gross_s.at[dt_slot] += g_v
                 div_ret_s.at[dt_slot] += max(0.0, g_v - n_v)
 
+    real_div_net_f = div_net_s.copy()
+    nf_doble_f = (1.0 - retencion_origen_por_pais(ticker, country_t)) * (1.0 - ret_dest)
+
     for ex_dt, div_u_o in d_orig_s[d_orig_s > 1e-8].items():
         sh_ex = float(sh_prev.at[ex_dt])
         if sh_ex <= 0.001:
@@ -1550,11 +1801,33 @@ def calcular_ficha_empresa(
             pay_dt = ex_dt + pd.Timedelta(days=int(offset_d))
         if pay_dt > hoy_ts:
             continue
-        if usa_real_f and max_fecha_broker_f is not None and pay_dt <= max_fecha_broker_f:
-            continue
         fx_p = float(conv_s.at[pay_dt]) if pay_dt in conv_s.index else float(conv_s.iloc[-1])
+        en_rango_f = (
+            usa_real_f
+            and min_fecha_broker_f is not None
+            and max_fecha_broker_f is not None
+            and (min_fecha_broker_f - pd.Timedelta(days=15)) <= pay_dt <= max_fecha_broker_f
+        )
+        sh_auto_f = sh_ex
+        if en_rango_f:
+            if has_div_flag_f:
+                sh_auto_f = float(sh_sin_prev_f.at[ex_dt])
+            else:
+                w_ini = max(rango[0], pay_dt - pd.Timedelta(days=30))
+                w_fin = min(rango[-1], pay_dt + pd.Timedelta(days=30))
+                real_net_win = float(real_div_net_f.loc[w_ini:w_fin].sum())
+                expected_net_doble = sh_ex * float(div_u_o) * fx_p * max(nf_doble_f, 0.1)
+                if real_net_win <= 0.01:
+                    sh_auto_f = sh_ex
+                elif expected_net_doble > 0.01 and real_net_win < expected_net_doble * 0.78:
+                    sh_cub = sh_ex * (real_net_win / expected_net_doble)
+                    sh_auto_f = max(0.0, sh_ex - sh_cub)
+                else:
+                    sh_auto_f = 0.0
+        if sh_auto_f <= 0.001:
+            continue
         dt_slot = pay_dt if pay_dt in div_gross_s.index else div_gross_s.index[-1]
-        g_v = sh_ex * float(div_u_o) * fx_p
+        g_v = sh_auto_f * float(div_u_o) * fx_p
         div_gross_s.at[dt_slot] += g_v
         div_net_s.at[dt_slot] += g_v * net_factor
         div_ret_s.at[dt_slot] += g_v * ret_factor
@@ -1569,6 +1842,12 @@ def calcular_ficha_empresa(
     df_serie = pd.DataFrame({
         "precio_base": p_base_s.values,
         "valor": val_s.values,
+        "coste": coste_arr,
+        "pg_ventas": pg_ventas_arr,
+        "compras": buys_arr,
+        "ventas": sells_arr,
+        "div_net": div_net_s.values,
+        "div_net_acum": div_net_s.cumsum().values,
         "r_sin_div": r_sin,
         "r_con_div": r_con,
     }, index=rango)
@@ -1591,6 +1870,10 @@ def calcular_ficha_empresa(
         "fechas_venta": sorted(set(fechas_venta)),
         "acciones": sh,
         "coste": coste_b,
+        "coste_orig": coste_o,
+        "pmc_orig": (coste_o / sh) if sh > 0 else 0.0,
+        "divisa_orig": curr_norm_f,
+        "precio_orig_actual": float(p_orig_s.iloc[-1]) if not p_orig_s.empty else 0.0,
         "pg_ventas": pg_ventas_b,
         "fx_hoy_a_base": float(conv_s.iloc[-1]),
     }

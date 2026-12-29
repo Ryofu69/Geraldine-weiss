@@ -13,7 +13,7 @@ if _ROOT_DIR not in sys.path:
     sys.path.insert(0, _ROOT_DIR)
 
 import cartera_utils
-if getattr(cartera_utils, "CARTERA_UTILS_VERSION", 0) < 7:
+if getattr(cartera_utils, "CARTERA_UTILS_VERSION", 0) < 11:
     importlib.reload(cartera_utils)
 
 from cartera_utils import (
@@ -583,11 +583,13 @@ def procesar_archivos_subidos(archivos_subidos, combinar_con_existente=False):
         try:
             df_tmp = leer_archivo_cartera(arch)
             if df_tmp is not None and not df_tmp.empty:
+                df_d_br = extraer_dividendos_broker(df_tmp)
+                tiene_divs_arch = (not df_d_br.empty)
                 df_n = normalizar_archivo_broker(df_tmp, etiqueta_origen=arch.name, key_prefix="dash_map")
                 if not df_n.empty:
+                    df_n["Divs_En_Hoja"] = tiene_divs_arch
                     dfs_norm.append(df_n)
-                df_d_br = extraer_dividendos_broker(df_tmp)
-                if not df_d_br.empty:
+                if tiene_divs_arch:
                     dfs_divs.append(df_d_br)
         except Exception as e:
             st.error(f"Error al leer **{arch.name}**: {e}")
@@ -636,7 +638,12 @@ def procesar_archivos_subidos(archivos_subidos, combinar_con_existente=False):
     if not df_comb.empty:
         df_limpio, _ = finalizar_y_deduplicar_ops(df_comb)
         if combinar_con_existente and isinstance(st.session_state.get("cartera_df_ops"), pd.DataFrame) and not st.session_state["cartera_df_ops"].empty:
-            df_unido = pd.concat([st.session_state["cartera_df_ops"], df_limpio], ignore_index=True)
+            df_prev_m = st.session_state["cartera_df_ops"].copy()
+            if "Divs_En_Hoja" not in df_prev_m.columns:
+                _dfb_prev = st.session_state.get("cartera_df_divs_broker")
+                _hay_dfb_prev = isinstance(_dfb_prev, pd.DataFrame) and not _dfb_prev.empty
+                df_prev_m["Divs_En_Hoja"] = _hay_dfb_prev
+            df_unido = pd.concat([df_prev_m, df_limpio], ignore_index=True)
             df_limpio, _ = finalizar_y_deduplicar_ops(df_unido)
         if not df_limpio.empty:
             st.session_state["cartera_df_ops"] = df_limpio
@@ -666,8 +673,8 @@ if not isinstance(df_ops_mem, pd.DataFrame) or df_ops_mem.empty:
     st.markdown("#### 📂 Carga tus operaciones para ver el Dashboard")
     st.caption("Si ya subiste tus archivos en la pestaña **Cartera**, aparecerán aquí automáticamente. También puedes subir uno o varios archivos de cualquier bróker directamente:")
     archivos_init = st.file_uploader(
-        "Sube historiales de tus brókers (CSV, XLSX o XLS)",
-        type=["csv", "xlsx", "xls"],
+        "Sube historiales de tus brókers (CSV, XLSX, XLS u ODS)",
+        type=["csv", "xlsx", "xls", "xlsm", "ods"],
         accept_multiple_files=True,
         key="dash_uploader_init",
     )
@@ -723,10 +730,28 @@ sym = res["simbolo"]
 ocultar = st.session_state["dash_ocultar_importes"]
 
 
+CURR_SYM_MAP = {
+    "EUR": "€",
+    "USD": "$",
+    "GBP": "£",
+    "GBp": "£",
+    "CHF": "CHF",
+    "CAD": "C$",
+    "DKK": "kr",
+}
+
+
 def fmt_dinero(val, signo=False):
     if ocultar:
         return f"•••••• {sym}"
     return fmt_es(val, 2, signo=signo, sufijo=f" {sym}")
+
+
+def fmt_divisa(val, curr_code, signo=False):
+    s_div = CURR_SYM_MAP.get(curr_code, curr_code)
+    if ocultar:
+        return f"•••••• {s_div}"
+    return fmt_es(val, 2, signo=signo, sufijo=f" {s_div}")
 
 
 def agregar_linea_bicolor_cero(fig: go.Figure, serie: pd.Series, nombre_hover: str):
@@ -765,22 +790,79 @@ def agregar_linea_bicolor_cero(fig: go.Figure, serie: pd.Series, nombre_hover: s
         fill="tozeroy", fillcolor="rgba(255, 82, 82, 0.16)",
         connectgaps=False, showlegend=False, hoverinfo="skip",
     ))
-    # Traza invisible sobre fechas reales para un hover limpio y sin duplicados
+    # Traza invisible sobre fechas reales para un hover limpio a 2 decimales sin duplicados
+    ys_hover_txt = [fmt_es(v, 2, signo=True, sufijo=" %") for v in ys_orig]
     fig.add_trace(go.Scatter(
-        x=xs_orig, y=ys_orig, mode="lines", name=nombre_hover,
+        x=xs_orig, y=[round(v, 2) for v in ys_orig], mode="lines", name=nombre_hover,
         line=dict(color="rgba(0,0,0,0)", width=0),
         showlegend=False,
-        hovertemplate=f"<b>{nombre_hover}</b>: %{{y:+.2f}} %<extra></extra>",
+        customdata=ys_hover_txt,
+        hovertemplate=f"<b>{nombre_hover}</b>: %{{customdata}}<extra></extra>",
     ))
 
 
 # ==========================================
-# CABECERA SUPERIOR (TÍTULO + OJO PRIVACIDAD + AJUSTES + "+ AÑADIR MOVIMIENTO")
+# DIÁLOGO MODAL PARA IMPORTAR / SUMAR ARCHIVOS (NO SE CIERRA AL SUBIR)
 # ==========================================
+@st.dialog("📂 Importar o sumar archivos de bróker", width="large")
+def mostrar_dialogo_importar():
+    st.caption(
+        "Sube uno o varios archivos (**CSV, XLSX, XLS, XLSM u ODS**). "
+        "Si un archivo no trae dividendos (p. ej. compras apuntadas a mano), "
+        "se calculan automáticamente desde Yahoo Finance sin perder los cobros reales de tus otros brókers."
+    )
+    arch_dlg = st.file_uploader(
+        "Selecciona tus archivos (puedes arrastrar varios a la vez)",
+        type=["csv", "xlsx", "xls", "xlsm", "ods"],
+        accept_multiple_files=True,
+        key="dash_dlg_uploader",
+    )
+
+    if arch_dlg:
+        st.markdown("##### Vista previa detectada")
+        alguna_valida = False
+        for a_item in arch_dlg:
+            try:
+                _df_raw_p = leer_archivo_cartera(a_item)
+                _df_n_p = normalizar_archivo_broker(_df_raw_p, etiqueta_origen=a_item.name, key_prefix="dlg_prev")
+                _df_d_p = extraer_dividendos_broker(_df_raw_p)
+                if not _df_n_p.empty:
+                    alguna_valida = True
+                    _tks_p = sorted(_df_n_p["Ticker"].unique().tolist())
+                    _tks_s = ", ".join(_tks_p[:8]) + (f" (+{len(_tks_p) - 8})" if len(_tks_p) > 8 else "")
+                    _div_msg = f" · {len(_df_d_p)} cobros div." if not _df_d_p.empty else " · sin dividendos (se calcularán automáticamente)"
+                    st.success(f"✅ **{a_item.name}**: {len(_df_n_p)} operación(es) [{_tks_s}]{_div_msg}")
+                elif not _df_d_p.empty:
+                    alguna_valida = True
+                    st.success(f"✅ **{a_item.name}**: {len(_df_d_p)} cobros de dividendos detectados")
+                else:
+                    st.warning(f"⚠️ **{a_item.name}**: leído pero no se detectaron filas válidas de Compra/Venta. Columnas: `{', '.join(list(_df_raw_p.columns)[:8])}`")
+            except Exception as _e_p:
+                st.error(f"❌ Error al leer **{a_item.name}**: {_e_p}")
+
+        b_d1, b_d2 = st.columns(2)
+        with b_d1:
+            if st.button("➕ Sumar a mi cartera actual", type="primary", use_container_width=True, disabled=not alguna_valida, key="btn_dlg_sumar"):
+                if procesar_archivos_subidos(arch_dlg, combinar_con_existente=True):
+                    st.session_state["dash_import_toast"] = f"✅ Archivo(s) añadidos a tu cartera ({len(st.session_state['cartera_df_ops'])} operaciones totales)."
+                    st.rerun()
+        with b_d2:
+            if st.button("🔄 Reemplazar toda la cartera", use_container_width=True, disabled=not alguna_valida, key="btn_dlg_reemp"):
+                if procesar_archivos_subidos(arch_dlg, combinar_con_existente=False):
+                    st.session_state["dash_import_toast"] = f"✅ Cartera actualizada ({len(st.session_state['cartera_df_ops'])} operaciones)."
+                    st.rerun()
+
+
+# ==========================================
+# CABECERA SUPERIOR (TÍTULO + OJO PRIVACIDAD + AJUSTES + ARCHIVOS + "+ AÑADIR MOVIMIENTO")
+# ==========================================
+if st.session_state.get("dash_import_toast"):
+    st.toast(st.session_state.pop("dash_import_toast"))
+
 ult_f = res["ultima_fecha"]
 fecha_cierre_txt = f"Precios al cierre del {ult_f.day} {MESES_ES_CORTO.get(ult_f.month, '')} · {res['divisa_base']}"
 
-h_left, h_eye, h_cfg, h_add = st.columns([5.8, 0.55, 1.35, 1.9], vertical_alignment="center")
+h_left, h_eye, h_cfg, h_files, h_add = st.columns([4.9, 0.55, 1.25, 1.35, 1.85], vertical_alignment="center")
 
 with h_left:
     st.markdown(
@@ -823,6 +905,10 @@ with h_cfg:
             guardar_objetivos(nuevo_obj)
             st.rerun()
 
+with h_files:
+    if st.button("📂 Archivos", help="Sumar o importar archivos CSV / Excel / ODS", use_container_width=True, key="btn_open_import_dlg"):
+        mostrar_dialogo_importar()
+
 with h_add:
     with st.popover("＋ Añadir movimiento", type="primary", use_container_width=True):
         tab_man, tab_imp = st.tabs(["✍️ Manual", "📂 Subir bróker"])
@@ -850,17 +936,9 @@ with h_add:
                 else:
                     st.warning("Introduce un ticker válido.")
         with tab_imp:
-            st.caption("Añade archivos de otro bróker (se unen y deduplican automáticamente) o reemplaza la cartera:")
-            arch_extra = st.file_uploader("CSV, XLSX o XLS", type=["csv", "xlsx", "xls"], accept_multiple_files=True, key="dash_up_extra")
-            b_add1, b_add2 = st.columns(2)
-            with b_add1:
-                if st.button("➕ Sumar bróker", use_container_width=True, disabled=not arch_extra):
-                    if procesar_archivos_subidos(arch_extra, combinar_con_existente=True):
-                        st.rerun()
-            with b_add2:
-                if st.button("🔄 Reemplazar", use_container_width=True, disabled=not arch_extra):
-                    if procesar_archivos_subidos(arch_extra, combinar_con_existente=False):
-                        st.rerun()
+            st.caption("Abre el importador para subir y sumar archivos de otros brókers (CSV, XLSX, XLS, ODS) con vista previa:")
+            if st.button("📂 Abrir importador de archivos", type="primary", use_container_width=True, key="btn_pop_open_dlg"):
+                mostrar_dialogo_importar()
 
 # Aviso discreto si algún ticker/ISIN no tuvo datos en Yahoo
 if res["omitidos"]:
@@ -1024,16 +1102,8 @@ if vista_activa == "Dashboard":
 
     # --- FILA 4: GRÁFICO DE RENTABILIDAD DE LA CARTERA VS BENCHMARK ---
     with st.container(border=True):
-        # Controles superiores del gráfico (Benchmark y Con/Sin dividendos)
-        gc_left, gc_bench, gc_div = st.columns([2.8, 1.35, 1.55], vertical_alignment="center")
-        with gc_bench:
-            bench_sel = st.segmented_control(
-                "Benchmark",
-                ["MSCI World", "S&P 500"],
-                default="S&P 500",
-                label_visibility="collapsed",
-                key="dash_bench_sel",
-            ) or "S&P 500"
+        # Fila superior del gráfico: título/leyenda + toggle Con/Sin dividendos
+        gc_left, gc_div = st.columns([3.5, 1.5], vertical_alignment="center")
         with gc_div:
             modo_div_sel = st.segmented_control(
                 "Dividendos",
@@ -1043,7 +1113,7 @@ if vista_activa == "Dashboard":
                 key="dash_modo_div",
             ) or "Con dividendos"
 
-        # Selector de rango temporal (exactamente los 11 botones de la captura)
+        # Fila 1 de controles: rango temporal a ancho completo (sin saltos de línea)
         periodos = ["30 días", "Mes en curso", "2M", "3M", "6M", "Año en curso", "12M", "2A", "3A", "5A", "Desde el inicio"]
         per_sel = st.segmented_control(
             "Periodo",
@@ -1053,128 +1123,346 @@ if vista_activa == "Dashboard":
             key="dash_periodo_sel",
         ) or "Año en curso"
 
-        df_twr = res["df_twr"]
-        fecha_fin = df_twr.index.max()
-        fecha_min_cartera = df_twr.index.min()
+        df_twr_full = res["df_twr"]
+        fecha_fin_full = df_twr_full.index.max()
+        fecha_min_full = df_twr_full.index.min()
+        anios_disp_g = [str(y) for y in range(int(fecha_fin_full.year), int(fecha_min_full.year) - 1, -1)]
+        anios_con_compras = [
+            str(int(y))
+            for y in sorted(
+                df_ops[df_ops["Operacion"] == "Compra"]["Fecha"].dt.year.dropna().unique(),
+                reverse=True,
+            )
+        ]
 
-        if per_sel == "30 días":
-            fecha_ini = fecha_fin - pd.Timedelta(days=30)
-        elif per_sel == "Mes en curso":
-            fecha_ini = pd.Timestamp(year=fecha_fin.year, month=fecha_fin.month, day=1)
-        elif per_sel == "2M":
-            fecha_ini = fecha_fin - pd.DateOffset(months=2)
-        elif per_sel == "3M":
-            fecha_ini = fecha_fin - pd.DateOffset(months=3)
-        elif per_sel == "6M":
-            fecha_ini = fecha_fin - pd.DateOffset(months=6)
-        elif per_sel == "Año en curso":
-            fecha_ini = pd.Timestamp(year=fecha_fin.year, month=1, day=1)
-        elif per_sel == "12M":
-            fecha_ini = fecha_fin - pd.DateOffset(years=1)
-        elif per_sel == "2A":
-            fecha_ini = fecha_fin - pd.DateOffset(years=2)
-        elif per_sel == "3A":
-            fecha_ini = fecha_fin - pd.DateOffset(years=3)
-        elif per_sel == "5A":
-            fecha_ini = fecha_fin - pd.DateOffset(years=5)
+        # Fila 2 de controles: índice + año concreto (ventana) + compras por año / añadas (independiente)
+        gc_bench, gc_yr, gc_scope = st.columns([2.05, 0.95, 1.55], vertical_alignment="bottom")
+        with gc_bench:
+            bench_sel_raw = st.segmented_control(
+                "Comparar con índice",
+                ["Sin índice", "MSCI World", "S&P 500", "STOXX 600", "IBEX 35"],
+                default="S&P 500",
+                key="dash_bench_sel",
+            )
+            bench_sel = bench_sel_raw if bench_sel_raw else "Sin índice"
+        with gc_yr:
+            anio_sel_str = st.selectbox(
+                "📅 Año a analizar",
+                ["— (Usar periodo)"] + anios_disp_g,
+                index=0,
+                key="dash_anio_concreto",
+                help="Elige un año natural concreto (1 ene – 31 dic) o déjalo en 'Usar periodo' para usar los botones de arriba (Año en curso, 12M, 3A, Desde el inicio...).",
+            )
+        es_anio_concreto = (anio_sel_str != "— (Usar periodo)")
+        with gc_scope:
+            anadas_sel = st.multiselect(
+                "🎯 Compras de qué año(s)",
+                options=anios_con_compras,
+                default=[],
+                placeholder="Toda la cartera",
+                key="dash_anadas_sel",
+                help="Déjalo vacío para ver toda la cartera, o selecciona uno o varios años de compra (ej. 2024, 2025, 2026) para ver cómo rinden esas compras en el periodo o año elegido.",
+            )
+
+        incluir_div_d = (modo_div_sel == "Con dividendos")
+
+        def _calc_ret_ventana(df_base_s: pd.DataFrame, f_ini_w: pd.Timestamp, f_fin_w: pd.Timestamp, f_min_base: pd.Timestamp, inc_div: bool) -> tuple[pd.Series, pd.DataFrame]:
+            df_w = df_base_s[(df_base_s.index >= f_ini_w) & (df_base_s.index <= f_fin_w)].copy()
+            if df_w.empty:
+                return pd.Series(dtype=float), df_w
+            if "coste" in df_w.columns and "div_net_acum" in df_w.columns:
+                if f_ini_w <= f_min_base:
+                    coste_ref_w = df_w["coste"].where(df_w["coste"] > 1e-6, df_w["compras"].cumsum())
+                    coste_ref_w = coste_ref_w.replace(0.0, np.nan).ffill()
+                    gan_w = (df_w["valor"] - df_w["coste"]) + df_w["pg_ventas"]
+                    if inc_div:
+                        gan_w = gan_w + df_w["div_net_acum"]
+                    r_w = ((gan_w / coste_ref_w) * 100.0).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+                else:
+                    v0_w = float(df_w["valor"].iloc[0])
+                    fc_w = df_w["compras"].copy()
+                    fv_w = df_w["ventas"].copy()
+                    fd_w = df_w["div_net"].copy()
+                    fc_w.iloc[0] = 0.0
+                    fv_w.iloc[0] = 0.0
+                    fd_w.iloc[0] = 0.0
+                    cap_w = v0_w + fc_w.cumsum()
+                    gan_p_w = (df_w["valor"] - v0_w) - (fc_w.cumsum() - fv_w.cumsum())
+                    if inc_div:
+                        gan_p_w = gan_p_w + fd_w.cumsum()
+                    r_w = ((gan_p_w / cap_w.replace(0.0, np.nan)) * 100.0).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+            else:
+                col_rw = "r_con_div" if inc_div else "r_sin_div"
+                r_w = ((1.0 + df_w[col_rw]).cumprod() - 1.0) * 100.0
+                if len(r_w) > 0 and f_ini_w > f_min_base:
+                    b0_w = 1.0 + (r_w.iloc[0] / 100.0)
+                    r_w = (((1.0 + r_w / 100.0) / b0_w) - 1.0) * 100.0
+            return r_w, df_w
+
+        # 1) Determinar la serie base (Toda la cartera vs Añadas seleccionadas)
+        usa_anadas = len(anadas_sel) > 0
+        anadas_ord_str = ", ".join(sorted(anadas_sel))
+        sin_datos_ventana = False
+        msg_sin_datos = ""
+        sub_filtro_txt = ""
+
+        if usa_anadas:
+            anadas_ints = [int(y) for y in anadas_sel]
+            df_ops_an = df_ops[(df_ops["Fecha"].dt.year.isin(anadas_ints)) & (df_ops["Operacion"] == "Compra")].copy()
+            if df_ops_an.empty:
+                df_base_graf = pd.DataFrame()
+                f_min_base = fecha_min_full
+                f_fin_base = fecha_fin_full
+                sin_datos_ventana = True
+                msg_sin_datos = f"No se encontraron compras en {anadas_ord_str}."
+            else:
+                res_an = calcular_metricas_dashboard(
+                    df_ops=df_ops_an,
+                    mercado=mercado,
+                    retencion_pct=float(st.session_state.get("cartera_retencion", 19.0)),
+                    divisa_base=res["divisa_base"],
+                    liquidez=0.0,
+                    doble_retencion=bool(obj.get("doble_retencion", True)),
+                    df_divs_broker=None,
+                )
+                if res_an.get("ok"):
+                    df_base_graf = res_an["df_twr"]
+                    f_min_base = df_base_graf.index.min()
+                    f_fin_base = df_base_graf.index.max()
+                    sub_filtro_txt = (
+                        f"Mostrando solo compras de **{anadas_ord_str}**: "
+                        f"{len(df_ops_an)} operaciones en {int(df_ops_an['Ticker'].nunique())} empresas "
+                        f"({fmt_dinero(float(res_an['coste_activo']))} invertidos)."
+                    )
+                else:
+                    df_base_graf = pd.DataFrame()
+                    f_min_base = fecha_min_full
+                    f_fin_base = fecha_fin_full
+                    sin_datos_ventana = True
+                    msg_sin_datos = f"Sin datos históricos suficientes para las compras de {anadas_ord_str}."
+            etiqueta_curva = f"Compras {anadas_ord_str}"
+            titulo_graf = f"RENTABILIDAD · COMPRAS {anadas_ord_str}"
         else:
-            fecha_ini = fecha_min_cartera
+            df_base_graf = df_twr_full
+            f_min_base = fecha_min_full
+            f_fin_base = fecha_fin_full
+            etiqueta_curva = "Tu cartera"
+            titulo_graf = "RENTABILIDAD DE LA CARTERA"
 
-        fecha_ini = max(fecha_ini, fecha_min_cartera)
-        df_win = df_twr[df_twr.index >= fecha_ini].copy()
-        if df_win.empty:
-            df_win = df_twr.copy()
+        # 2) Determinar la ventana temporal (Año concreto o botones de Periodo)
+        if es_anio_concreto:
+            yr_num = int(anio_sel_str)
+            f_win_ini_req = pd.Timestamp(year=yr_num, month=1, day=1)
+            f_win_fin_req = min(pd.Timestamp(year=yr_num, month=12, day=31), f_fin_base)
+            titulo_graf = f"{titulo_graf} ({yr_num})"
+            if not usa_anadas:
+                sub_filtro_txt = f"Evolución de toda la cartera durante el ejercicio **{yr_num}**."
+        else:
+            f_win_fin_req = f_fin_base
+            if per_sel == "30 días":
+                f_win_ini_req = f_fin_base - pd.Timedelta(days=30)
+            elif per_sel == "Mes en curso":
+                f_win_ini_req = pd.Timestamp(year=f_fin_base.year, month=f_fin_base.month, day=1)
+            elif per_sel == "2M":
+                f_win_ini_req = f_fin_base - pd.DateOffset(months=2)
+            elif per_sel == "3M":
+                f_win_ini_req = f_fin_base - pd.DateOffset(months=3)
+            elif per_sel == "6M":
+                f_win_ini_req = f_fin_base - pd.DateOffset(months=6)
+            elif per_sel == "Año en curso":
+                f_win_ini_req = pd.Timestamp(year=f_fin_base.year, month=1, day=1)
+            elif per_sel == "12M":
+                f_win_ini_req = f_fin_base - pd.DateOffset(years=1)
+            elif per_sel == "2A":
+                f_win_ini_req = f_fin_base - pd.DateOffset(years=2)
+            elif per_sel == "3A":
+                f_win_ini_req = f_fin_base - pd.DateOffset(years=3)
+            elif per_sel == "5A":
+                f_win_ini_req = f_fin_base - pd.DateOffset(years=5)
+            else:
+                f_win_ini_req = f_min_base
 
-        col_r = "r_con_div" if modo_div_sel == "Con dividendos" else "r_sin_div"
-        ret_serie = ((1.0 + df_win[col_r]).cumprod() - 1.0) * 100.0
-        # Asegurar inicio exacto en 0%
-        if len(ret_serie) > 0:
-            base_0 = 1.0 + (ret_serie.iloc[0] / 100.0)
-            ret_serie = (((1.0 + ret_serie / 100.0) / base_0) - 1.0) * 100.0
+        # 3) Recortar la serie a la ventana elegida
+        fecha_ini = max(f_win_ini_req, f_min_base)
+        fecha_fin_w = f_win_fin_req
+        if not sin_datos_ventana and not df_base_graf.empty and fecha_ini <= fecha_fin_w:
+            ret_serie, df_win = _calc_ret_ventana(df_base_graf, fecha_ini, fecha_fin_w, f_min_base, incluir_div_d)
+            if df_win.empty:
+                sin_datos_ventana = True
+                msg_sin_datos = f"Las compras de **{anadas_ord_str}** todavía no existían en el periodo seleccionado."
+        else:
+            ret_serie = pd.Series(dtype=float)
+            df_win = pd.DataFrame()
+            sin_datos_ventana = True
+            if not msg_sin_datos:
+                msg_sin_datos = f"Las compras de **{anadas_ord_str}** todavía no existían en **{anio_sel_str if es_anio_concreto else per_sel}**."
+
         rent_periodo = float(ret_serie.iloc[-1]) if len(ret_serie) > 0 else 0.0
 
         # Benchmark alineado a la misma ventana temporal, misma divisa (EUR/USD) y mismo criterio de dividendos
-        s_bench_raw = descargar_benchmark(
-            bench_sel,
-            fecha_ini.strftime("%Y-%m-%d"),
-            divisa_base=res["divisa_base"],
-            con_dividendos=(modo_div_sel == "Con dividendos"),
-        )
+        mostrar_bench = (bench_sel != "Sin índice") and (not sin_datos_ventana) and (not df_win.empty)
         bench_ret = pd.Series(dtype=float)
         rent_bench = 0.0
-        if not s_bench_raw.empty:
-            s_b_al = s_bench_raw.reindex(df_win.index).ffill().bfill()
-            if not s_b_al.empty and float(s_b_al.iloc[0]) > 0:
-                bench_ret = ((s_b_al / float(s_b_al.iloc[0])) - 1.0) * 100.0
-                rent_bench = float(bench_ret.iloc[-1])
+        if mostrar_bench:
+            s_bench_raw = descargar_benchmark(
+                bench_sel,
+                fecha_ini.strftime("%Y-%m-%d"),
+                divisa_base=res["divisa_base"],
+                con_dividendos=incluir_div_d,
+            )
+            if not s_bench_raw.empty:
+                s_b_al = s_bench_raw.reindex(df_win.index).ffill().bfill()
+                if not s_b_al.empty and float(s_b_al.iloc[0]) > 0:
+                    bench_ret = ((s_b_al / float(s_b_al.iloc[0])) - 1.0) * 100.0
+                    rent_bench = float(bench_ret.iloc[-1])
 
         col_rp = "#1fd655" if rent_periodo >= 0 else "#ff5252"
         col_rb = "#1fd655" if rent_bench >= 0 else "#ff5252"
         bench_label = f"{bench_sel} ({res['divisa_base']})"
+        leyenda_bench_html = (
+            f'<span><span style="color:#9ea4ac;">━━</span> <span style="color:#d7dce2;">{bench_label}</span> '
+            f'<span style="color:{col_rb};">{fmt_es(rent_bench, 2, signo=True, sufijo=" %")}</span></span>'
+            if (mostrar_bench and not bench_ret.empty) else ""
+        )
 
         with gc_left:
-            st.markdown(f"""
-            <div class="chart-header">
-                <div>
-                    <div class="chart-title">RENTABILIDAD DE LA CARTERA <span style="opacity:0.65;">ⓘ</span></div>
-                    <div class="chart-big-pct" style="color: {col_rp};">{fmt_es(rent_periodo, 2, signo=True, sufijo=' %')}</div>
-                </div>
-                <div class="chart-legend-inline">
-                    <span><span style="color:#1fd655;">━━</span> <span style="color:#d7dce2;">Tu cartera</span> <span style="color:{col_rp};">{fmt_es(rent_periodo, 2, signo=True, sufijo=' %')}</span></span>
-                    <span><span style="color:#9ea4ac;">━━</span> <span style="color:#d7dce2;">{bench_label}</span> <span style="color:{col_rb};">{fmt_es(rent_bench, 2, signo=True, sufijo=' %')}</span></span>
-                </div>
-            </div>
-            """, unsafe_allow_html=True)
+            html_chart_hdr = (
+                '<div class="chart-header">'
+                '<div>'
+                f'<div class="chart-title">{titulo_graf} <span style="opacity:0.65;" title="Rentabilidad real sobre tu capital invertido.">ⓘ</span></div>'
+                f'<div class="chart-big-pct" style="color: {col_rp};">{("—" if sin_datos_ventana else fmt_es(rent_periodo, 2, signo=True, sufijo=" %"))}</div>'
+                '</div>'
+                '<div class="chart-legend-inline">'
+                f'<span><span style="color:{col_rp};">━━</span> <span style="color:#d7dce2;">{etiqueta_curva}</span> <span style="color:{col_rp};">{("—" if sin_datos_ventana else fmt_es(rent_periodo, 2, signo=True, sufijo=" %"))}</span></span>'
+                f'{leyenda_bench_html}'
+                '</div>'
+                '</div>'
+            )
+            st.markdown(html_chart_hdr, unsafe_allow_html=True)
 
-        # Gráfico Plotly fiel al estilo de la captura
-        fig_perf = go.Figure()
+        if sin_datos_ventana:
+            st.info(msg_sin_datos)
+        else:
+            if sub_filtro_txt:
+                st.caption(f"🎯 {sub_filtro_txt}")
 
-        # Línea de referencia 0%
-        fig_perf.add_hline(y=0, line_color="rgba(255,255,255,0.14)", line_width=1)
+            # Gráfico Plotly fiel al estilo de la captura
+            fig_perf = go.Figure()
 
-        # Tu cartera (verde por encima de 0 %, rojo por debajo de 0 %)
-        agregar_linea_bicolor_cero(fig_perf, ret_serie, "Tu cartera")
+            # Línea de referencia 0%
+            fig_perf.add_hline(y=0, line_color="rgba(255,255,255,0.14)", line_width=1)
 
-        # Benchmark (línea gris fina)
-        if not bench_ret.empty:
-            fig_perf.add_trace(go.Scatter(
-                x=bench_ret.index,
-                y=bench_ret.values,
-                mode="lines",
-                name=bench_label,
-                line=dict(color="#9aa0a8", width=1.4),
-                hovertemplate=f"<b>{bench_label}</b>: %{{y:+.2f}} %<extra></extra>",
-            ))
+            # Tu cartera / Añada (verde por encima de 0 %, rojo por debajo de 0 %)
+            agregar_linea_bicolor_cero(fig_perf, ret_serie, etiqueta_curva)
 
-        fig_perf.update_layout(
-            template="plotly_dark",
-            height=330,
-            margin=dict(l=6, r=14, t=12, b=8),
-            paper_bgcolor="rgba(0,0,0,0)",
-            plot_bgcolor="rgba(0,0,0,0)",
-            showlegend=False,
-            hovermode="x unified",
-            xaxis=dict(
-                showgrid=False,
-                zeroline=False,
-                tickfont=dict(color="#9ea4ac", size=11),
-            ),
-            yaxis=dict(
-                showgrid=True,
-                gridcolor="rgba(255,255,255,0.06)",
-                zeroline=False,
-                ticksuffix=" %",
-                tickfont=dict(color="#c8cdd4", size=11),
-            ),
-        )
-        st.plotly_chart(fig_perf, use_container_width=True, config={"displayModeBar": False})
-        nombre_idx_pie = "S&P 500 Total Return" if (bench_sel == "S&P 500" and modo_div_sel == "Con dividendos") else (
-            "S&P 500 (^GSPC)" if bench_sel == "S&P 500" else "iShares MSCI World (URTH/IWDA)"
-        )
-        st.markdown(
-            f"<div style='color:#9ea4ac; font-size:0.76rem; margin-top:-6px;'>Índice: {nombre_idx_pie}, {modo_div_sel.lower()}, en {res['divisa_base']}.</div>",
-            unsafe_allow_html=True,
-        )
+            # Benchmark (línea gris fina)
+            if not bench_ret.empty:
+                bench_vals_r = [round(float(v), 2) for v in bench_ret.values]
+                bench_txt_h = [fmt_es(v, 2, signo=True, sufijo=" %") for v in bench_vals_r]
+                fig_perf.add_trace(go.Scatter(
+                    x=bench_ret.index,
+                    y=bench_vals_r,
+                    mode="lines",
+                    name=bench_label,
+                    line=dict(color="#9aa0a8", width=1.4),
+                    customdata=bench_txt_h,
+                    hovertemplate=f"<b>{bench_label}</b>: %{{customdata}}<extra></extra>",
+                ))
+
+            fig_perf.update_layout(
+                template="plotly_dark",
+                height=330,
+                margin=dict(l=6, r=14, t=12, b=8),
+                paper_bgcolor="rgba(0,0,0,0)",
+                plot_bgcolor="rgba(0,0,0,0)",
+                showlegend=False,
+                hovermode="x unified",
+                xaxis=dict(
+                    showgrid=False,
+                    zeroline=False,
+                    tickfont=dict(color="#9ea4ac", size=11),
+                ),
+                yaxis=dict(
+                    showgrid=True,
+                    gridcolor="rgba(255,255,255,0.06)",
+                    zeroline=False,
+                    ticksuffix=" %",
+                    hoverformat=".2f",
+                    tickfont=dict(color="#c8cdd4", size=11),
+                ),
+            )
+            st.plotly_chart(fig_perf, use_container_width=True, config={"displayModeBar": False})
+            if mostrar_bench:
+                _map_idx_pie = {
+                    "S&P 500": "S&P 500 Total Return" if modo_div_sel == "Con dividendos" else "S&P 500 (^GSPC)",
+                    "MSCI World": "iShares MSCI World (URTH/IWDA)",
+                    "STOXX 600": "STOXX Europe 600 Total Return (EXSA.DE)" if modo_div_sel == "Con dividendos" else "STOXX Europe 600 (^STOXX)",
+                    "IBEX 35": "IBEX 35 Total Return (BBVAI.MC)" if modo_div_sel == "Con dividendos" else "IBEX 35 (^IBEX)",
+                }
+                nombre_idx_pie = _map_idx_pie.get(bench_sel, bench_sel)
+                st.markdown(
+                    f"<div style='color:#9ea4ac; font-size:0.76rem; margin-top:-6px;'>Índice: {nombre_idx_pie}, {modo_div_sel.lower()}, en {res['divisa_base']}.</div>",
+                    unsafe_allow_html=True,
+                )
+
+        # Tabla desplegable año a año: evolución de toda la cartera + calidad de cada añada de compras
+        with st.expander(f"📅 Resumen año a año ({modo_div_sel.lower()}) — evolución de la cartera y añadas", expanded=False):
+            _rows_anual = []
+            for _yr_s in anios_disp_g:
+                _y = int(_yr_s)
+                _fi = max(pd.Timestamp(year=_y, month=1, day=1), fecha_min_full)
+                _ff = min(pd.Timestamp(year=_y, month=12, day=31), fecha_fin_full)
+                _rs_all, _ = _calc_ret_ventana(df_twr_full, _fi, _ff, fecha_min_full, incluir_div_d)
+                _ret_cartera_y = float(_rs_all.iloc[-1]) if len(_rs_all) > 0 else 0.0
+
+                _ops_y = df_ops[(df_ops["Fecha"].dt.year == _y) & (df_ops["Operacion"] == "Compra")].copy()
+                if not _ops_y.empty:
+                    _res_y = calcular_metricas_dashboard(
+                        df_ops=_ops_y,
+                        mercado=mercado,
+                        retencion_pct=float(st.session_state.get("cartera_retencion", 19.0)),
+                        divisa_base=res["divisa_base"],
+                        liquidez=0.0,
+                        doble_retencion=bool(obj.get("doble_retencion", True)),
+                        df_divs_broker=None,
+                    )
+                    if _res_y.get("ok"):
+                        _tw_y = _res_y["df_twr"]
+                        _fm_y = _tw_y.index.min()
+                        _rs_an_y, _ = _calc_ret_ventana(_tw_y, _fm_y, _ff, _fm_y, incluir_div_d)
+                        _rs_an_hoy, _ = _calc_ret_ventana(_tw_y, _fm_y, _tw_y.index.max(), _fm_y, incluir_div_d)
+                        _txt_ops = f"{len(_ops_y)} ({int(_ops_y['Ticker'].nunique())} emp.)"
+                        _txt_inv = fmt_dinero(float(_res_y["coste_activo"]))
+                        _txt_an_y = fmt_es(float(_rs_an_y.iloc[-1]), 2, signo=True, sufijo=" %") if len(_rs_an_y) > 0 else "—"
+                        _txt_an_h = fmt_es(float(_rs_an_hoy.iloc[-1]), 2, signo=True, sufijo=" %") if len(_rs_an_hoy) > 0 else "—"
+                    else:
+                        _txt_ops, _txt_inv, _txt_an_y, _txt_an_h = "—", "—", "—", "—"
+                else:
+                    _txt_ops, _txt_inv, _txt_an_y, _txt_an_h = "Sin compras", "—", "—", "—"
+
+                _rows_anual.append({
+                    "Año": _yr_s,
+                    "Toda la cartera (año)": fmt_es(_ret_cartera_y, 2, signo=True, sufijo=" %"),
+                    "Compras ese año": _txt_ops,
+                    "Invertido ese año": _txt_inv,
+                    "Añada (ese año)": _txt_an_y,
+                    "Añada (hasta hoy)": _txt_an_h,
+                })
+
+            _df_an_show = pd.DataFrame(_rows_anual)
+
+            def _col_an_pct(v):
+                if isinstance(v, str) and v.startswith("+"):
+                    return "color: #1fd655; font-weight: 700;"
+                if isinstance(v, str) and v.startswith("-"):
+                    return "color: #ff5252; font-weight: 700;"
+                return "color: #9ea4ac;"
+
+            _sty_an = _df_an_show.style
+            _cols_p_an = ["Toda la cartera (año)", "Añada (ese año)", "Añada (hasta hoy)"]
+            _sty_an = _sty_an.map(_col_an_pct, subset=_cols_p_an) if hasattr(_sty_an, "map") else _sty_an.applymap(_col_an_pct, subset=_cols_p_an)
+            st.dataframe(_sty_an, use_container_width=True, hide_index=True, height=min(360, 42 + len(_df_an_show) * 35))
+            st.caption("Compara cómo rindió tu cartera cada año natural y cómo evolucionan las compras de cada añada (tanto en su propio año como acumuladas hasta hoy).")
 
     # --- FILA 5: MAPA DE CALOR (TREEMAP) DE POSICIONES (TOTAL / HOY) ---
     df_pos_map = res["posiciones_df"]
@@ -1338,7 +1626,20 @@ elif vista_activa == "Cartera":
 
         nombre_emp = info_f["nombre"] if info_f.get("nombre") else (r_ab["Empresa"] if es_abierta else ficha_tk)
         fx_hoy_base = ficha_calc.get("fx_hoy_a_base", 1.0) if ficha_calc.get("ok") else 1.0
+        _raw_curr_f = mercado.get("curr", {}).get(ficha_tk) or info_f.get("divisa") or res["divisa_base"]
+        div_orig_f = "GBP" if _raw_curr_f == "GBp" else str(_raw_curr_f).upper()
+        es_otra_divisa = (div_orig_f != res["divisa_base"])
         p_act_base = float(r_ab["Precio"]) if es_abierta else (float(info_f["precio_orig"] or 0.0) * fx_hoy_base)
+        _hist_tk_f = mercado.get("hist", {}).get(ficha_tk, pd.Series(dtype=float))
+        p_act_orig = (
+            float(ficha_calc["precio_orig_actual"])
+            if ficha_calc.get("ok") and ficha_calc.get("precio_orig_actual")
+            else (
+                float(r_ab["Precio Orig"])
+                if (es_abierta and "Precio Orig" in r_ab and pd.notna(r_ab["Precio Orig"]))
+                else (float(_hist_tk_f.iloc[-1]) if not _hist_tk_f.empty else float(info_f.get("precio_orig") or 0.0))
+            )
+        )
         hoy_pct_f = float(r_ab["Hoy %"]) if es_abierta else 0.0
         col_hoy_f = "#1fd655" if hoy_pct_f >= 0 else "#ff5252"
 
@@ -1361,10 +1662,14 @@ elif vista_activa == "Cartera":
                 unsafe_allow_html=True,
             )
         with fb_price:
+            sub_p_orig = (
+                f'<span style="font-size:0.88rem; font-weight:600; color:#9ea4ac; margin-left:6px;">({fmt_divisa(p_act_orig, div_orig_f)})</span>'
+                if (es_otra_divisa and p_act_orig > 0) else ""
+            )
             st.markdown(
                 f"""
                 <div style="line-height:1.15;">
-                    <div style="font-size:1.45rem; font-weight:800; color:#ffffff; font-variant-numeric:tabular-nums;">{fmt_dinero(p_act_base)}</div>
+                    <div style="font-size:1.45rem; font-weight:800; color:#ffffff; font-variant-numeric:tabular-nums;">{fmt_dinero(p_act_base)}{sub_p_orig}</div>
                     <div style="font-size:0.82rem; font-weight:700; color:{col_hoy_f};">{fmt_es(hoy_pct_f, 2, signo=True, sufijo=' % hoy')}</div>
                     <div style="font-size:0.74rem; color:#9ea4ac;">Cierre del {ult_f.day} {MESES_ES_CORTO.get(ult_f.month, '')}</div>
                 </div>
@@ -1424,6 +1729,30 @@ elif vista_activa == "Cartera":
         pg_con_div_pct = (gan_tot_pos / cost_pos * 100.0) if cost_pos > 0 else 0.0
         acc_pos = float(r_ab["Acciones"]) if es_abierta else 0.0
         pmc_pos = float(r_ab["PMC"]) if es_abierta else 0.0
+        # Calcular también el Precio Medio en divisa original (p. ej. USD) con respaldo directo sobre df_ops
+        pmc_orig_pos = 0.0
+        if es_abierta:
+            if "PMC Orig" in r_ab and pd.notna(r_ab["PMC Orig"]) and float(r_ab["PMC Orig"]) > 0:
+                pmc_orig_pos = float(r_ab["PMC Orig"])
+            elif ficha_calc.get("ok") and float(ficha_calc.get("pmc_orig", 0.0)) > 0:
+                pmc_orig_pos = float(ficha_calc["pmc_orig"])
+            else:
+                _df_tk_o = df_ops[df_ops["Ticker"] == ficha_tk].sort_values("Fecha")
+                _sh_o, _cost_o = 0.0, 0.0
+                for _, _ro_o in _df_tk_o.iterrows():
+                    _a_o = float(_ro_o["Acciones"])
+                    _p_o = float(_ro_o["Precio"])
+                    if _raw_curr_f == "GBp" and p_act_orig > 0 and _p_o > p_act_orig * 20:
+                        _p_o = _p_o / 100.0
+                    if str(_ro_o["Operacion"]) == "Compra":
+                        _sh_o += _a_o
+                        _cost_o += _a_o * _p_o
+                    elif str(_ro_o["Operacion"]) == "Venta" and _sh_o > 0:
+                        _ae_o = min(_a_o, _sh_o)
+                        _pmp_o = _cost_o / _sh_o
+                        _sh_o -= _ae_o
+                        _cost_o = max(0.0, _cost_o - _ae_o * _pmp_o)
+                pmc_orig_pos = (_cost_o / _sh_o) if _sh_o > 0 else 0.0
         peso_pos = float(r_ab["Peso %"]) if es_abierta else 0.0
         renta_anual_pos = float(r_ab["Div Anual Neto"]) if es_abierta else 0.0
         dpa_pos = float(r_ab["DPA Anual"]) if es_abierta else (float(info_f.get("dpa_orig") or 0.0) * fx_hoy_base)
@@ -1465,6 +1794,11 @@ elif vista_activa == "Cartera":
             f'<span class="ficha-v" style="color:{"#1fd655" if pg_v_pos >= 0 else "#ff5252"};">{fmt_dinero(pg_v_pos, signo=True)}</span></div>'
             if abs(pg_v_pos) > 0.01 else ""
         )
+        fila_pmc_orig_html = (
+            f'<div class="ficha-row"><span class="ficha-k">Precio medio ({div_orig_f})</span>'
+            f'<span class="ficha-v" style="color:#d7dce2;">{fmt_divisa(pmc_orig_pos, div_orig_f)}</span></div>'
+            if (es_otra_divisa and pmc_orig_pos > 0) else ""
+        )
 
         html_ficha_izq = "".join(line.strip() for line in f"""
         <div class="dash-card" style="height:100%;">
@@ -1484,6 +1818,7 @@ elif vista_activa == "Cartera":
                     <div class="ficha-sec">POSICIÓN</div>
                     <div class="ficha-row"><span class="ficha-k">Acciones</span><span class="ficha-v">{fmt_acciones(acc_pos)}</span></div>
                     <div class="ficha-row"><span class="ficha-k">Precio medio</span><span class="ficha-v">{fmt_dinero(pmc_pos)}</span></div>
+                    {fila_pmc_orig_html}
                     <div class="ficha-row"><span class="ficha-k">Invertido</span><span class="ficha-v">{fmt_dinero(cost_pos)}</span></div>
                     <div class="ficha-row"><span class="ficha-k">Peso en la cartera</span><span class="ficha-v">{fmt_es(peso_pos, 1, sufijo=' %')}</span></div>
                     <div class="ficha-sec">DIVIDENDOS</div>
@@ -1536,7 +1871,54 @@ elif vista_activa == "Cartera":
                         key=f"ficha_per_{ficha_tk}",
                     ) or "Año en curso"
 
-                    df_sf = ficha_calc["df_serie"]
+                    df_sf = ficha_calc["df_serie"].copy()
+                    if "coste" not in df_sf.columns or "div_net_acum" not in df_sf.columns:
+                        _idx_sf = df_sf.index
+                        _n_sf = len(_idx_sf)
+                        _c_arr = np.zeros(_n_sf, dtype=float)
+                        _pg_arr = np.zeros(_n_sf, dtype=float)
+                        _buy_arr = np.zeros(_n_sf, dtype=float)
+                        _sell_arr = np.zeros(_n_sf, dtype=float)
+                        _ops_by_d = {}
+                        _ops_f = ficha_calc.get("ops_df", pd.DataFrame())
+                        if isinstance(_ops_f, pd.DataFrame) and not _ops_f.empty:
+                            for _, _ro in _ops_f.sort_values("Fecha").iterrows():
+                                _d_o = pd.Timestamp(_ro["Fecha"]).normalize()
+                                if _d_o not in _idx_sf:
+                                    _cand = _idx_sf[_idx_sf >= _d_o]
+                                    _d_o = _cand[0] if len(_cand) > 0 else _idx_sf[-1]
+                                _ops_by_d.setdefault(_d_o, []).append((str(_ro["Tipo"]), float(_ro["Acciones"]), float(_ro["Precio"])))
+                        _sh_tmp, _cost_tmp, _pg_tmp = 0.0, 0.0, 0.0
+                        for _ii, _dd in enumerate(_idx_sf):
+                            if _dd in _ops_by_d:
+                                for _tp, _ac, _pr in _ops_by_d[_dd]:
+                                    if _tp == "Compra":
+                                        _sh_tmp += _ac
+                                        _cost_tmp += _ac * _pr
+                                        _buy_arr[_ii] += _ac * _pr
+                                    elif _tp == "Venta" and _sh_tmp > 0:
+                                        _ae = min(_ac, _sh_tmp)
+                                        _pmp = _cost_tmp / _sh_tmp
+                                        _pg_tmp += _ae * (_pr - _pmp)
+                                        _sell_arr[_ii] += _ae * _pr
+                                        _sh_tmp -= _ae
+                                        _cost_tmp = max(0.0, _cost_tmp - _ae * _pmp)
+                            _c_arr[_ii] = _cost_tmp
+                            _pg_arr[_ii] = _pg_tmp
+                        _div_s = pd.Series(0.0, index=_idx_sf)
+                        _cob_f = ficha_calc.get("cobros_df", pd.DataFrame())
+                        if isinstance(_cob_f, pd.DataFrame) and not _cob_f.empty:
+                            for _, _rc in _cob_f.iterrows():
+                                _dc = pd.Timestamp(_rc["Fecha"]).normalize()
+                                _slot = _dc if _dc in _div_s.index else (_idx_sf[0] if _dc < _idx_sf[0] else _idx_sf[-1])
+                                _div_s.at[_slot] += float(_rc["Neto"])
+                        df_sf["coste"] = _c_arr
+                        df_sf["pg_ventas"] = _pg_arr
+                        df_sf["compras"] = _buy_arr
+                        df_sf["ventas"] = _sell_arr
+                        df_sf["div_net"] = _div_s.values
+                        df_sf["div_net_acum"] = _div_s.cumsum().values
+
                     f_fin = df_sf.index.max()
                     f_min = df_sf.index.min()
                     if f_per_sel == "30 días": f_ini = f_fin - pd.Timedelta(days=30)
@@ -1556,11 +1938,36 @@ elif vista_activa == "Cartera":
                     if df_wf.empty:
                         df_wf = df_sf.copy()
 
-                    col_rf = "r_con_div" if f_modo_div == "Con dividendos" else "r_sin_div"
-                    mi_ret_s = ((1.0 + df_wf[col_rf]).cumprod() - 1.0) * 100.0
-                    if len(mi_ret_s) > 0:
-                        b0 = 1.0 + mi_ret_s.iloc[0] / 100.0
-                        mi_ret_s = (((1.0 + mi_ret_s / 100.0) / b0) - 1.0) * 100.0
+                    incluir_div_f = (f_modo_div == "Con dividendos")
+                    if "coste" in df_wf.columns and "div_net_acum" in df_wf.columns:
+                        if f_ini <= f_min:
+                            # Desde el inicio: rentabilidad real sobre capital invertido (recoge todas las compras y el precio medio)
+                            coste_ref_s = df_wf["coste"].where(df_wf["coste"] > 1e-6, df_wf["compras"].cumsum())
+                            coste_ref_s = coste_ref_s.replace(0.0, np.nan).ffill()
+                            gan_s = (df_wf["valor"] - df_wf["coste"]) + df_wf["pg_ventas"]
+                            if incluir_div_f:
+                                gan_s = gan_s + df_wf["div_net_acum"]
+                            mi_ret_s = ((gan_s / coste_ref_s) * 100.0).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+                        else:
+                            # Subperiodo (30d, YTD, 12M, etc.): P&G del periodo sobre capital en juego (valor inicial + compras del periodo)
+                            v0_p = float(df_wf["valor"].iloc[0])
+                            flujo_c = df_wf["compras"].copy()
+                            flujo_v = df_wf["ventas"].copy()
+                            flujo_d = df_wf["div_net"].copy()
+                            flujo_c.iloc[0] = 0.0
+                            flujo_v.iloc[0] = 0.0
+                            flujo_d.iloc[0] = 0.0
+                            cap_p = v0_p + flujo_c.cumsum()
+                            gan_p = (df_wf["valor"] - v0_p) - (flujo_c.cumsum() - flujo_v.cumsum())
+                            if incluir_div_f:
+                                gan_p = gan_p + flujo_d.cumsum()
+                            mi_ret_s = ((gan_p / cap_p.replace(0.0, np.nan)) * 100.0).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+                    else:
+                        col_rf = "r_con_div" if incluir_div_f else "r_sin_div"
+                        mi_ret_s = ((1.0 + df_wf[col_rf]).cumprod() - 1.0) * 100.0
+                        if len(mi_ret_s) > 0:
+                            b0 = 1.0 + mi_ret_s.iloc[0] / 100.0
+                            mi_ret_s = (((1.0 + mi_ret_s / 100.0) / b0) - 1.0) * 100.0
                     mi_ret_fin = float(mi_ret_s.iloc[-1]) if len(mi_ret_s) > 0 else 0.0
 
                     p0_s = float(df_wf["precio_base"].iloc[0])
@@ -1573,7 +1980,7 @@ elif vista_activa == "Cartera":
                     with fc_top_l:
                         st.markdown(f"""
                         <div>
-                            <div class="chart-title">RENTABILIDAD <span style="opacity:0.65;">ⓘ</span></div>
+                            <div class="chart-title">RENTABILIDAD <span style="opacity:0.65;" title="Rentabilidad real sobre tu capital invertido (recoge todas tus compras escalonadas y tu precio medio), comparada con la cotización de la acción.">ⓘ</span></div>
                             <div class="chart-big-pct" style="color:{col_mr};">{fmt_es(mi_ret_fin, 2, signo=True, sufijo=' %')}</div>
                             <div class="chart-legend-inline" style="padding-top:2px; font-size:0.78rem;">
                                 <span><span style="color:{col_mr};">━━</span> <span style="color:#d7dce2;">Mi rentabilidad en {ficha_tk}</span> <span style="color:{col_mr};">{fmt_es(mi_ret_fin, 2, signo=True, sufijo=' %')}</span></span>
@@ -1586,10 +1993,13 @@ elif vista_activa == "Cartera":
                     fig_f.add_hline(y=0, line_color="rgba(255,255,255,0.14)", line_width=1)
 
                     # Línea de la acción (gris fina)
+                    tk_vals_r = [round(float(v), 2) for v in tk_ret_s.values]
+                    tk_txt_h = [fmt_es(v, 2, signo=True, sufijo=" %") for v in tk_vals_r]
                     fig_f.add_trace(go.Scatter(
-                        x=tk_ret_s.index, y=tk_ret_s.values, mode="lines", name=ficha_tk,
+                        x=tk_ret_s.index, y=tk_vals_r, mode="lines", name=ficha_tk,
                         line=dict(color="#9aa0a8", width=1.4),
-                        hovertemplate=f"<b>{ficha_tk}</b>: %{{y:+.2f}} %<extra></extra>",
+                        customdata=tk_txt_h,
+                        hovertemplate=f"<b>{ficha_tk}</b>: %{{customdata}}<extra></extra>",
                     ))
 
                     # Mi rentabilidad en la acción (verde sobre 0 %, rojo bajo 0 %)
@@ -1632,7 +2042,7 @@ elif vista_activa == "Cartera":
                         showlegend=False,
                         hovermode="x unified",
                         xaxis=dict(showgrid=False, zeroline=False, tickfont=dict(color="#9ea4ac", size=11)),
-                        yaxis=dict(showgrid=True, gridcolor="rgba(255,255,255,0.06)", zeroline=False, ticksuffix=" %", tickfont=dict(color="#c8cdd4", size=11)),
+                        yaxis=dict(showgrid=True, gridcolor="rgba(255,255,255,0.06)", zeroline=False, ticksuffix=" %", hoverformat=".2f", tickfont=dict(color="#c8cdd4", size=11)),
                     )
                     st.plotly_chart(fig_f, use_container_width=True, config={"displayModeBar": False})
                 else:
@@ -1642,21 +2052,87 @@ elif vista_activa == "Cartera":
 
         # --- FILA 2 DE LA FICHA: OPERACIONES ---
         with st.container(border=True):
-            st.markdown("<div class='chart-title' style='margin-bottom:10px;'>OPERACIONES</div>", unsafe_allow_html=True)
-            ops_f_df = ficha_calc.get("ops_df", pd.DataFrame()) if ficha_calc.get("ok") else pd.DataFrame()
+            _ops_hdr_r = ""
+            if es_abierta and pmc_pos > 0:
+                _pmc_txt = fmt_dinero(pmc_pos)
+                if es_otra_divisa and pmc_orig_pos > 0:
+                    _pmc_txt = f"{fmt_divisa(pmc_orig_pos, div_orig_f)} · {fmt_dinero(pmc_pos)}"
+                _act_txt = fmt_divisa(p_act_orig, div_orig_f) if (es_otra_divisa and p_act_orig > 0) else fmt_dinero(p_act_base)
+                _ops_hdr_r = (
+                    f"<span style='font-size:0.80rem; color:#c8cdd4; font-variant-numeric:tabular-nums;'>"
+                    f"Precio medio: <b style='color:#ffffff;'>{_pmc_txt}</b>"
+                    f" &nbsp;·&nbsp; Actual: <b style='color:#ffffff;'>{_act_txt}</b>"
+                    f"</span>"
+                )
+            st.markdown(
+                f"<div style='display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;'>"
+                f"<span class='chart-title'>OPERACIONES</span>{_ops_hdr_r}</div>",
+                unsafe_allow_html=True,
+            )
+            ops_f_df = ficha_calc.get("ops_df", pd.DataFrame()).copy() if ficha_calc.get("ok") else pd.DataFrame()
             if ops_f_df.empty:
                 st.info("No hay operaciones registradas para esta empresa.")
             else:
-                df_ops_show = pd.DataFrame([
-                    {
+                # Respaldo en página por si cartera_utils aún no se recargó en memoria con "Precio Orig"
+                if "Precio Orig" not in ops_f_df.columns:
+                    _df_orig_m = df_ops[df_ops["Ticker"] == ficha_tk].copy()
+                    _df_orig_m["Fecha"] = pd.to_datetime(_df_orig_m["Fecha"], errors="coerce").dt.normalize()
+                    _buckets_orig = {}
+                    for _, _rm in _df_orig_m.iterrows():
+                        _po_v = float(_rm["Precio"])
+                        if _raw_curr_f == "GBp" and p_act_orig > 0 and _po_v > p_act_orig * 20:
+                            _po_v = _po_v / 100.0
+                        _k_b = (_rm["Fecha"], str(_rm["Operacion"]), round(float(_rm["Acciones"]), 6))
+                        _buckets_orig.setdefault(_k_b, []).append(_po_v)
+                    for _k_b in _buckets_orig:
+                        _buckets_orig[_k_b].sort()
+                    # Emparejar respetando el orden de precio en cada clave (en un mismo día el FX es idéntico)
+                    _idx_por_k = {}
+                    for _i_row, _rf in ops_f_df.iterrows():
+                        _k_b = (pd.Timestamp(_rf["Fecha"]).normalize(), str(_rf["Tipo"]), round(float(_rf["Acciones"]), 6))
+                        _idx_por_k.setdefault(_k_b, []).append((float(_rf["Precio"]), _i_row))
+                    _p_orig_asign = pd.Series(np.nan, index=ops_f_df.index, dtype=float)
+                    for _k_b, _pares in _idx_por_k.items():
+                        _pares.sort(key=lambda x: x[0])
+                        _vals_o = _buckets_orig.get(_k_b, [])
+                        for _j, (_pb_v, _i_row) in enumerate(_pares):
+                            if _j < len(_vals_o):
+                                _p_orig_asign.at[_i_row] = _vals_o[_j]
+                            else:
+                                _p_orig_asign.at[_i_row] = _pb_v / max(fx_hoy_base, 1e-6)
+                    ops_f_df["Precio Orig"] = _p_orig_asign.values
+
+                _rows_ops_disp = []
+                for _, r in ops_f_df.iterrows():
+                    _p_orig_r = float(r.get("Precio Orig", 0.0))
+                    _p_base_r = float(r["Precio"])
+                    if r["Tipo"] == "Compra":
+                        if es_otra_divisa and _p_orig_r > 0 and p_act_orig > 0:
+                            _vs_act = ((p_act_orig - _p_orig_r) / _p_orig_r) * 100.0
+                            _vs_txt = fmt_es(_vs_act, 2, signo=True, sufijo=" %")
+                        elif (not es_otra_divisa) and _p_base_r > 0 and p_act_base > 0:
+                            _vs_act = ((p_act_base - _p_base_r) / _p_base_r) * 100.0
+                            _vs_txt = fmt_es(_vs_act, 2, signo=True, sufijo=" %")
+                        else:
+                            _vs_txt = "—"
+                    else:
+                        _vs_txt = "—"
+
+                    _row_d = {
                         "Fecha": f"{r['Fecha'].day} {MESES_ES_CORTO.get(r['Fecha'].month, '')} {r['Fecha'].year}",
                         "Tipo": r["Tipo"],
                         "Acciones": fmt_acciones(r["Acciones"]),
-                        "Precio": fmt_dinero(r["Precio"]),
-                        f"Total ({res['divisa_base']})": fmt_dinero(r["Importe"]),
                     }
-                    for _, r in ops_f_df.iterrows()
-                ])
+                    if es_otra_divisa:
+                        _row_d[f"Precio ({div_orig_f})"] = fmt_divisa(_p_orig_r, div_orig_f)
+                        _row_d[f"Precio ({res['divisa_base']})"] = fmt_dinero(_p_base_r)
+                    else:
+                        _row_d[f"Precio ({res['divisa_base']})"] = fmt_dinero(_p_base_r)
+                    _row_d["vs Actual"] = _vs_txt
+                    _row_d[f"Total ({res['divisa_base']})"] = fmt_dinero(r["Importe"])
+                    _rows_ops_disp.append(_row_d)
+
+                df_ops_show = pd.DataFrame(_rows_ops_disp)
 
                 def _col_tipo_op(v):
                     if v == "Compra":
@@ -1665,8 +2141,18 @@ elif vista_activa == "Cartera":
                         return "color: #ff5252; font-weight: 700;"
                     return ""
 
+                def _col_vs_act(v):
+                    if isinstance(v, str) and v.startswith("+"):
+                        return "color: #1fd655; font-weight: 700;"
+                    if isinstance(v, str) and v.startswith("-"):
+                        return "color: #ff5252; font-weight: 700;"
+                    return "color: #9ea4ac;"
+
                 sty_op = df_ops_show.style
-                sty_op = sty_op.map(_col_tipo_op, subset=["Tipo"]) if hasattr(sty_op, "map") else sty_op.applymap(_col_tipo_op, subset=["Tipo"])
+                if hasattr(sty_op, "map"):
+                    sty_op = sty_op.map(_col_tipo_op, subset=["Tipo"]).map(_col_vs_act, subset=["vs Actual"])
+                else:
+                    sty_op = sty_op.applymap(_col_tipo_op, subset=["Tipo"]).applymap(_col_vs_act, subset=["vs Actual"])
                 st.dataframe(sty_op, use_container_width=True, hide_index=True, height=min(360, 42 + len(df_ops_show) * 35))
 
         st.markdown("<div style='height:12px;'></div>", unsafe_allow_html=True)
@@ -1784,7 +2270,7 @@ elif vista_activa == "Cartera":
                         paper_bgcolor="rgba(0,0,0,0)",
                         plot_bgcolor="rgba(0,0,0,0)",
                         showlegend=False,
-                        yaxis=dict(showgrid=True, gridcolor="rgba(255,255,255,0.06)", ticksuffix=f" {sym}"),
+                        yaxis=dict(showgrid=True, gridcolor="rgba(255,255,255,0.06)", ticksuffix=f" {sym}", hoverformat=".2f"),
                     )
                     st.plotly_chart(fig_ev, use_container_width=True, config={"displayModeBar": False})
 
@@ -2267,7 +2753,7 @@ elif vista_activa == "Dividendos":
                 margin=dict(l=8, r=12, t=32, b=8),
                 paper_bgcolor="rgba(0,0,0,0)",
                 plot_bgcolor="rgba(0,0,0,0)",
-                yaxis=dict(showgrid=True, gridcolor="rgba(255,255,255,0.06)", ticksuffix=f" {sym}", tickfont=dict(color="#c8cdd4", size=11)),
+                yaxis=dict(showgrid=True, gridcolor="rgba(255,255,255,0.06)", ticksuffix=f" {sym}", hoverformat=".2f", tickfont=dict(color="#c8cdd4", size=11)),
             )
             st.plotly_chart(fig_ev_d, use_container_width=True, config={"displayModeBar": False})
 
@@ -2466,28 +2952,34 @@ elif vista_activa == "Análisis":
         with ca1:
             st.markdown("##### 🛡️ Peso por posición (% de cartera)")
             top_p = df_pos.head(15).sort_values("Peso %", ascending=True)
+            _w_txts = [fmt_es(v, 2, sufijo=" %") for v in top_p["Peso %"]]
             fig_w = go.Figure(go.Bar(
                 y=top_p["Ticker"],
-                x=top_p["Peso %"],
+                x=[round(float(v), 2) for v in top_p["Peso %"]],
                 orientation="h",
                 marker_color="#1fd655",
-                text=[fmt_es(v, 1, sufijo=" %") for v in top_p["Peso %"]],
+                text=_w_txts,
+                customdata=_w_txts,
+                hovertemplate="<b>%{y}</b>: %{customdata}<extra></extra>",
                 textposition="auto",
             ))
-            fig_w.update_layout(template="plotly_dark", height=420, margin=dict(l=0, r=16, t=10, b=0), paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
+            fig_w.update_layout(template="plotly_dark", height=420, margin=dict(l=0, r=16, t=10, b=0), paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", xaxis=dict(hoverformat=".2f"))
             st.plotly_chart(fig_w, use_container_width=True)
         with ca2:
             st.markdown("##### 🎯 Ganancia / Pérdida latente por empresa")
             ord_g = df_pos.sort_values("Ganancia Latente", ascending=True)
+            _g_txts = [fmt_dinero(x, signo=True) for x in ord_g["Ganancia Latente"]]
             fig_g = go.Figure(go.Bar(
                 y=ord_g["Ticker"],
-                x=ord_g["Ganancia Latente"],
+                x=[round(float(x), 2) for x in ord_g["Ganancia Latente"]],
                 orientation="h",
                 marker_color=["#1fd655" if x >= 0 else "#ff5252" for x in ord_g["Ganancia Latente"]],
-                text=[fmt_dinero(x, signo=True) for x in ord_g["Ganancia Latente"]],
+                text=_g_txts,
+                customdata=_g_txts,
+                hovertemplate="<b>%{y}</b>: %{customdata}<extra></extra>",
                 textposition="auto",
             ))
-            fig_g.update_layout(template="plotly_dark", height=420, margin=dict(l=0, r=16, t=10, b=0), paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
+            fig_g.update_layout(template="plotly_dark", height=420, margin=dict(l=0, r=16, t=10, b=0), paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", xaxis=dict(hoverformat=".2f"))
             st.plotly_chart(fig_g, use_container_width=True)
 
 # ==========================================
