@@ -1,0 +1,13 @@
+.env
+.env.*
+*.key
+*.pem
+*.db
+*.sqlite
+secrets/
+*.xls
+*.xlsx
+*.csv
+datos_privados/
+dgr_config.json
+objetivos_cartera.json

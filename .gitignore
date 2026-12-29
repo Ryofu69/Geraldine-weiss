@@ -1,0 +1,21 @@
+# Datos privados de cartera (nunca subir a GitHub)
+*.xls
+*.xlsx
+*.csv
+datos_privados/
+dgr_config.json
+objetivos_cartera.json
+
+# Entorno y secretos
+.env
+.env.*
+*.key
+*.pem
+*.db
+*.sqlite
+secrets/
+
+# Caché Python
+__pycache__/
+*.pyc
+.pytest_cache/

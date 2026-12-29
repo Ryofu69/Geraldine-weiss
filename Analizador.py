@@ -1,6 +1,9 @@
+import json
+import os
 import re
 import warnings
 from datetime import datetime, timedelta
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -11,6 +14,140 @@ import streamlit as st
 import yfinance as yf
 
 warnings.filterwarnings("ignore")
+
+ARCHIVO_RATINGS_AZ = "ratings_crediticios.json"
+_RATING_SCORE_AZ = {
+    "AAA": 10.0, "AA+": 9.5, "AA": 9.0, "AA-": 8.5,
+    "A+": 8.0, "A": 7.5, "A-": 7.0,
+    "BBB+": 6.0, "BBB": 5.5, "BBB-": 5.0,
+    "BB+": 4.0, "BB": 3.5, "BB-": 3.0,
+    "B+": 2.5, "B": 2.0, "B-": 1.5, "CCC": 1.0,
+}
+_RATING_RANK_AZ = ["AAA", "AA+", "AA", "AA-", "A+", "A", "A-", "BBB+", "BBB", "BBB-", "BB+", "BB", "BB-", "B+", "B", "B-", "CCC"]
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def cargar_ratings_verificados_az():
+    for ruta in (ARCHIVO_RATINGS_AZ, os.path.join(os.path.dirname(__file__), ARCHIVO_RATINGS_AZ)):
+        if os.path.exists(ruta):
+            try:
+                with open(ruta, "r", encoding="utf-8") as f:
+                    d = json.load(f)
+                return d.get("ratings", {}), d.get("fecha_actualizacion", "")
+            except Exception:
+                pass
+    return {}, ""
+
+def _html_logo_empresa_az(ticker: str, website: str, size: int = 38) -> str:
+    tk_u = str(ticker or "").strip().upper()
+    dom = ""
+    if website:
+        w = str(website).strip()
+        if not w.startswith(("http://", "https://")):
+            w = "https://" + w
+        dom = urlparse(w).netloc.lower().strip().split(":")[0]
+        for pref in ("www.", "corporate.", "investor.", "investors.", "ir.", "group.", "about.", "global."):
+            if dom.startswith(pref):
+                dom = dom[len(pref):]
+    urls = []
+    if tk_u and "." not in tk_u:
+        urls.append(f"https://assets.parqet.com/logos/symbol/{tk_u}?format=png")
+    if dom:
+        urls.append(f"https://www.google.com/s2/favicons?domain={dom}&sz=128")
+    if not urls:
+        return ""
+    prim = urls[0]
+    err_js = (
+        f"this.onerror=function(){{this.style.display='none';}};this.src='{urls[1]}';"
+        if len(urls) >= 2 else "this.style.display='none';"
+    )
+    return (
+        f'<img src="{prim}" alt="{tk_u}" onerror="{err_js}" '
+        f'style="width:{size}px; height:{size}px; border-radius:9px; object-fit:contain; '
+        f'background:#ffffff; padding:3px; border:1px solid rgba(255,255,255,0.16); flex-shrink:0;" />'
+    )
+
+
+def _fmt_fecha_rat_az(f_str: str) -> str:
+    if not f_str:
+        return "N/D"
+    p = str(f_str).strip().split("-")
+    return f"{p[2]}/{p[1]}/{p[0]}" if len(p) == 3 else str(f_str)
+
+def _color_rating_az(lbl: str | None) -> str:
+    sc = _RATING_SCORE_AZ.get(str(lbl or "").strip().upper(), 0.0)
+    if sc >= 7.0:
+        return "#21c354"
+    if sc >= 5.0:
+        return "#faca2b"
+    if sc > 0:
+        return "#ff4b4b"
+    return "#9ca3af"
+
+def _desc_rating_az(lbl: str | None) -> str:
+    sc = _RATING_SCORE_AZ.get(str(lbl or "").strip().upper(), 0.0)
+    if sc >= 9.0: return "Calidad Máxima (Prime)"
+    if sc >= 7.0: return "Grado Inversión · Alta (Weiss A)"
+    if sc >= 5.0: return "Grado Inversión · Medio"
+    if sc > 0: return "Grado Especulativo (Bono Basura)"
+    return "Sin calificación"
+
+def _desviacion_rating_az(real_lbl: str | None, sint_lbl: str | None):
+    r_u = str(real_lbl or "").strip().upper()
+    s_u = str(sint_lbl or "").strip().upper()
+    if r_u not in _RATING_RANK_AZ or s_u not in _RATING_RANK_AZ:
+        return None, "Sin comparación", "#9ca3af"
+    delta = _RATING_RANK_AZ.index(r_u) - _RATING_RANK_AZ.index(s_u)
+    if delta == 0:
+        return 0, "0 escalones (coincide)", "#21c354"
+    suf = "escalón" if abs(delta) == 1 else "escalones"
+    if delta > 0:
+        return delta, f"+{delta} {suf} (fórmula más fuerte)", "#21c354" if delta <= 2 else "#38bdf8"
+    return delta, f"{delta} {suf} (fórmula más baja)", "#faca2b" if delta == -1 else "#ff4b4b"
+
+def _rating_sintetico_az(cob_int, dn_eb, es_util_reit, es_fin, roic_roe, tiene_caja_neta):
+    if es_fin:
+        if roic_roe is None:
+            return None, 0.0
+        g = "A+" if roic_roe >= 15 else ("A" if roic_roe >= 12 else ("A-" if roic_roe >= 9.5 else ("BBB+" if roic_roe >= 7.5 else "BBB")))
+        return g, _RATING_SCORE_AZ[g]
+    if tiene_caja_neta:
+        if cob_int is None or cob_int >= 12.0: return "AA", 9.0
+        if cob_int >= 7.0: return "AA-", 8.5
+        return "A+", 8.0
+    pts_cob = None
+    if cob_int is not None:
+        th_c = (
+            [(8.0, 9.0), (5.5, 8.0), (4.0, 7.5), (3.0, 7.0), (2.4, 6.0), (1.9, 5.5), (1.5, 5.0), (1.2, 4.0)]
+            if es_util_reit else
+            [(12.5, 9.5), (9.5, 9.0), (7.5, 8.0), (6.0, 7.5), (4.5, 7.0), (3.5, 6.0), (2.7, 5.5), (2.0, 5.0), (1.5, 4.0)]
+        )
+        pts_cob = 3.0
+        for lc, sc in th_c:
+            if cob_int >= lc:
+                pts_cob = sc
+                break
+    pts_lev = None
+    if dn_eb is not None and 0 <= dn_eb < 900:
+        th_l = (
+            [(2.5, 9.0), (3.5, 8.0), (4.5, 7.0), (5.5, 6.0), (6.5, 5.5), (7.5, 5.0), (9.0, 4.0)]
+            if es_util_reit else
+            [(0.8, 9.5), (1.5, 8.5), (2.0, 8.0), (2.5, 7.5), (3.0, 7.0), (3.6, 6.0), (4.2, 5.5), (5.0, 5.0), (6.0, 4.0)]
+        )
+        pts_lev = 3.0
+        for ll, sl in th_l:
+            if dn_eb <= ll:
+                pts_lev = sl
+                break
+    if pts_cob is None and pts_lev is None:
+        return None, 0.0
+    sc_comb = (pts_cob * 0.55 + pts_lev * 0.45) if (pts_cob is not None and pts_lev is not None) else (pts_cob if pts_cob is not None else pts_lev)
+    for lim_s, lbl_g in (
+        (9.3, "AA+"), (8.8, "AA"), (8.3, "AA-"), (7.8, "A+"), (7.3, "A"), (6.6, "A-"),
+        (5.8, "BBB+"), (5.3, "BBB"), (4.7, "BBB-"), (3.8, "BB+"), (3.2, "BB"), (0.0, "B+"),
+    ):
+        if sc_comb >= lim_s:
+            return lbl_g, _RATING_SCORE_AZ[lbl_g]
+    return "B+", 2.5
 
 # ==============================================================================
 # CONFIGURACIÓN DE PÁGINA Y ESTILOS CSS UNIFICADOS
@@ -218,6 +355,20 @@ st.markdown(
         color: #E5E7EB;
     }
     .styled-table tr:last-child td { border-bottom: none; }
+    .az-tip-wrap {
+        position: relative; display: inline-block; cursor: help;
+    }
+    .az-tip-wrap .az-tip-box {
+        visibility: hidden; opacity: 0;
+        position: absolute; bottom: 130%; right: 0;
+        width: 265px; background: #0f172a; color: #e2e8f0;
+        border: 1px solid #38bdf8; border-radius: 8px;
+        padding: 8px 10px; font-size: 0.74rem; font-weight: 500;
+        line-height: 1.38; z-index: 9999; pointer-events: none;
+        box-shadow: 0 8px 20px rgba(0,0,0,0.65); transition: opacity 0.12s ease;
+        text-align: left; white-space: normal;
+    }
+    .az-tip-wrap:hover .az-tip-box { visibility: visible; opacity: 1; }
     </style>
     """,
     unsafe_allow_html=True,
@@ -615,31 +766,48 @@ def procesar_dividendos_robusto(dividendos, ticker_symbol, año_actual, precio_a
     else:
         pagos_por_año = 1
 
-    # Normalizar años atípicos por scrip o pago extraordinario
+    # Filtrar cupones extraordinarios puntuales en pagadoras trimestrales/mensuales (ej. TROW 2021 $3.00)
+    if pagos_por_año >= 3 and len(divs_clean) >= 5:
+        keep_reg = []
+        for idx_p in range(len(divs_clean)):
+            v_p = float(divs_clean.iloc[idx_p])
+            dt_p = divs_clean.index[idx_p]
+            mismo_yr = divs_clean[divs_clean.index.year == dt_p.year]
+            lo_i, hi_i = max(0, idx_p - 4), min(len(divs_clean), idx_p + 5)
+            vec = [float(divs_clean.iloc[k]) for k in range(lo_i, hi_i) if k != idx_p]
+            med_v = float(np.median(vec)) if vec else v_p
+            cerca_otro = any(abs((divs_clean.index[k] - dt_p).days) <= 40 for k in range(lo_i, hi_i) if k != idx_p)
+            if len(mismo_yr) > pagos_por_año and med_v > 0 and v_p > med_v * 1.55:
+                continue
+            if cerca_otro and med_v > 0 and v_p > med_v * 1.65:
+                continue
+            keep_reg.append(idx_p)
+        if keep_reg:
+            divs_clean = divs_clean.iloc[keep_reg]
+            divs_por_año = divs_clean.groupby(divs_clean.index.year).sum()
+
+    # Normalizar años atípicos por scrip o pago extraordinario puntual (EU y US)
     divs_para_bandas = divs_por_año.copy()
     años_cerrados = divs_para_bandas[divs_para_bandas.index < año_actual]
     anios_normalizados = []
 
-    if es_europea and len(años_cerrados) >= 5:
-        mediana_5a = float(años_cerrados.tail(6).median())
-        for y in años_cerrados.index:
-            if mediana_5a > 0 and divs_para_bandas.loc[y] > mediana_5a * 1.45:
-                vecinos = [
-                    divs_para_bandas.loc[v]
-                    for v in [y - 1, y - 2, y + 1]
-                    if v in años_cerrados.index and divs_para_bandas.loc[v] <= mediana_5a * 1.45
-                ]
-                if vecinos:
-                    divs_para_bandas.loc[y] = float(np.max(vecinos)) * 1.05
-                    anios_normalizados.append(int(y))
+    anios_cl_list = list(años_cerrados.index)
+    for idx_y in range(1, len(anios_cl_list) - 1):
+        y = anios_cl_list[idx_y]
+        v_cur = float(divs_para_bandas.loc[y])
+        v_prev = float(divs_para_bandas.loc[anios_cl_list[idx_y - 1]])
+        v_next = float(divs_para_bandas.loc[anios_cl_list[idx_y + 1]])
+        if v_prev > 0 and v_next > 0 and v_cur > max(v_prev, v_next) * 1.40:
+            divs_para_bandas.loc[y] = (v_prev + v_next) / 2.0
+            anios_normalizados.append(int(y))
 
     # Corregir desfase de calendario (ej. 3 o 5 pagos en un año trimestral)
-    if not es_europea and pagos_por_año in (2, 4, 12):
+    if pagos_por_año in (2, 4, 12):
         conteo_anual = divs_clean.groupby(divs_clean.index.year).count()
         for y in años_cerrados.index:
             c = int(conteo_anual.loc[y])
             if c > 0 and c != pagos_por_año and abs(c - pagos_por_año) == 1:
-                divs_para_bandas.loc[y] = (divs_por_año.loc[y] / c) * pagos_por_año
+                divs_para_bandas.loc[y] = (float(divs_para_bandas.loc[y]) / c) * pagos_por_año
                 anios_normalizados.append(int(y))
 
     if es_peniques_uk and fd_info > (precio_actual * 0.25):
@@ -649,7 +817,12 @@ def procesar_dividendos_robusto(dividendos, ticker_symbol, año_actual, precio_a
     ultimo_año_bandas = float(divs_para_bandas[divs_para_bandas.index < año_actual].iloc[-1]) if not años_cerrados.empty else 0.0
 
     ult_fecha_div = divs_clean.index[-1]
-    div_ttm_real = float(divs_clean[divs_clean.index > (ult_fecha_div - pd.DateOffset(days=370))].sum())
+    if pagos_por_año == 1:
+        div_ttm_real = float(divs_clean.iloc[-1])
+    elif pagos_por_año == 2 and len(divs_clean) >= 2 and (divs_clean.index[-1] - divs_clean.index[-2]).days >= 90:
+        div_ttm_real = float(divs_clean.iloc[-2:].sum())
+    else:
+        div_ttm_real = float(divs_clean[divs_clean.index > (ult_fecha_div - pd.DateOffset(days=362))].sum())
 
     if es_europea or pagos_por_año in (1, 2):
         ref_anual_real = max(div_ttm_real, ultimo_año_bandas)
@@ -1608,9 +1781,9 @@ def ejecutar_analisis_completo():
         else 0.0
     )
 
-    if (es_utility_pura or es_telecom or es_reit_puro) and yield_actual > 4.0:
+    if (es_utility_pura or es_telecom or es_reit_puro) and yield_actual >= 3.0:
         chowder_target = 8.0
-        criterio_chowder_txt = "Sector Regulado / REIT / Utility con Yield > 4,0% (Meta ≥ 8,0)"
+        criterio_chowder_txt = "Sector Regulado / REIT / Utility con Yield ≥ 3,0% (Meta ≥ 8,0)"
     elif yield_actual >= 3.0:
         chowder_target = 12.0
         criterio_chowder_txt = "Yield Inicial ≥ 3,0% (Meta estándar ≥ 12,0)"
@@ -1631,26 +1804,272 @@ def ejecutar_analisis_completo():
     else:
         pts_chowder = 0.0
 
-    score_val = min(10.0, round(pts_yield + pts_pfcf + pts_per + pts_chowder, 1))
+    # ==========================================================================
+    # MOTOR UNIFICADO WEISS (6 IQT + 6 COMPRA) · DGI MODERNO (6 FCF + 4 ENTRADA) · RATING CREDITICIO
+    # ==========================================================================
+    es_util_o_reit_est = es_reit_puro or es_utility_pura
+    tiene_caja_neta_az = (total_cash >= total_debt) and (ebitda > 0 or total_cash > 0)
+    ratings_map_az, fecha_rat_glob_az = cargar_ratings_verificados_az()
+    ref_rat_az = ratings_map_az.get(ticker_symbol)
+    rat_sint_az, rat_sint_sc_az = _rating_sintetico_az(
+        cobertura_intereses,
+        deuda_ebitda if not es_financiera else None,
+        es_util_o_reit_est,
+        es_financiera,
+        metrica_rentabilidad,
+        tiene_caja_neta_az,
+    )
+    if ref_rat_az:
+        rat_eval_lbl_az = str(ref_rat_az.get("rating", "N/D")).strip().upper()
+        rat_eval_sc_az = _RATING_SCORE_AZ.get(rat_eval_lbl_az, 0.0)
+        rat_eval_src_az = f"{ref_rat_az.get('agencia', 'S&P')} verif."
+        rat_fch_az = _fmt_fecha_rat_az(ref_rat_az.get("fecha") or fecha_rat_glob_az)
+        rat_persp_az = ref_rat_az.get("perspectiva", "Estable")
+    elif rat_sint_az:
+        rat_eval_lbl_az = rat_sint_az
+        rat_eval_sc_az = rat_sint_sc_az
+        rat_eval_src_az = "Fórmula Damodaran"
+        rat_fch_az = ""
+        rat_persp_az = "Estimado"
+    else:
+        rat_eval_lbl_az, rat_eval_sc_az, rat_eval_src_az, rat_fch_az, rat_persp_az = "N/D", 0.0, "N/D", "", ""
+    delta_rat_az, txt_desv_az, col_desv_az = _desviacion_rating_az(
+        ref_rat_az.get("rating") if ref_rat_az else None,
+        rat_sint_az,
+    )
+
+    # Subidas en 12A, DGR 3A y DGR 12A (Sello "G" mayúscula vs "g" minúscula de IQT)
+    subidas_12a_az = 0
+    da12_az = dividendos_barras.tail(13)
+    if len(da12_az) >= 2:
+        a12 = list(da12_az.values)
+        subidas_12a_az = sum(1 for i_d in range(1, len(a12)) if a12[i_d] > a12[i_d - 1] * 1.005)
+    dgr_3y_az = None
+    if len(dividendos_barras) >= 4 and float(dividendos_barras.iloc[-4]) > 0:
+        n_d3_az = int(dividendos_barras.index[-1] - dividendos_barras.index[-4])
+        if n_d3_az > 0:
+            dgr_3y_az = (((float(dividendos_barras.iloc[-1]) / float(dividendos_barras.iloc[-4])) ** (1.0 / n_d3_az)) - 1.0) * 100.0
+    dgr_12y_az, n_dgr12_az = None, 0
+    if len(dividendos_barras) >= 13 and float(dividendos_barras.iloc[-13]) > 0:
+        n_dgr12_az = int(dividendos_barras.index[-1] - dividendos_barras.index[-13])
+        if n_dgr12_az > 0:
+            dgr_12y_az = (((float(dividendos_barras.iloc[-1]) / float(dividendos_barras.iloc[-13])) ** (1.0 / n_dgr12_az)) - 1.0) * 100.0
+    elif len(dividendos_barras) >= 6 and float(dividendos_barras.iloc[0]) > 0:
+        n_dgr12_az = int(dividendos_barras.index[-1] - dividendos_barras.index[0])
+        if n_dgr12_az > 0:
+            dgr_12y_az = (((float(dividendos_barras.iloc[-1]) / float(dividendos_barras.iloc[0])) ** (1.0 / n_dgr12_az)) - 1.0) * 100.0
+    cumple_12a_g_az = bool(dgr_12y_az is not None and n_dgr12_az >= 10 and dgr_12y_az >= 10.0)
+    ritmo_rec_g_az = bool((dgr_5y is not None and dgr_5y >= 10.0) and (dgr_3y_az is None or dgr_3y_az >= 10.0))
+    sello_g_tipo_az = "G" if (cumple_12a_g_az and ritmo_rec_g_az) else ("g" if cumple_12a_g_az else "")
+    es_sello_g_az = bool(sello_g_tipo_az in ("G", "g"))
+    badge_kpi_g_az = " 🌟G" if sello_g_tipo_az == "G" else (" 🔸g" if sello_g_tipo_az == "g" else "")
+    badge_sub_g_az = ' · 🌟 "G"' if sello_g_tipo_az == "G" else (' · 🔸 "g"' if sello_g_tipo_az == "g" else "")
+    badge_sello_az = ' · 🌟 Sello "G"' if sello_g_tipo_az == "G" else (' · 🔸 Sello "g"' if sello_g_tipo_az == "g" else "")
+    lbl_dgr12_az = f"DGR{n_dgr12_az}A" if (dgr_12y_az is not None and n_dgr12_az > 0) else "DGR5A"
+    txt_dgr12_az = f_num(dgr_12y_az, 1, "%", True) if dgr_12y_az is not None else f_num(dgr_5y, 1, "%", True)
+
+    # Ciclo Weiss (U / R / O / D) para detectar escape del suelo P95/P90
+    ciclo_az_lbl, ciclo_az_col, ciclo_az_det = "N/D", "#9ca3af", ""
+    try:
+        _c_az = historial["Close"].dropna().astype(float)
+        _n_az = len(_c_az)
+        _sma50_a = float(_c_az.tail(50).mean()) if _n_az >= 30 else None
+        _sma50_ap = float(_c_az.iloc[-70:-20].mean()) if _n_az >= 70 else None
+        _sma50_up_a = bool(_sma50_a is not None and _sma50_ap is not None and _sma50_a > _sma50_ap * 1.002)
+        _r1m_a = ((precio_actual / float(_c_az.iloc[-22])) - 1.0) * 100.0 if _n_az >= 22 and float(_c_az.iloc[-22]) > 0 else None
+        _r3m_a = ((precio_actual / float(_c_az.iloc[-64])) - 1.0) * 100.0 if _n_az >= 64 and float(_c_az.iloc[-64]) > 0 else None
+        _m52_a = float(_c_az.tail(252).min()) if _n_az >= 20 else precio_actual
+        _reb52_a = ((precio_actual / _m52_a) - 1.0) * 100.0 if _m52_a > 0 else 0.0
+        _ab50_a = bool(_sma50_a is not None and precio_actual >= _sma50_a)
+        _gir_ra = _ab50_a and ((_r1m_a is not None and _r1m_a > 1.5) or (_r3m_a is not None and _r3m_a > 2.0) or _sma50_up_a)
+        _freb_a = (_reb52_a >= 10.0) and (_r1m_a is not None and _r1m_a > 0.0)
+        _cay_da = (not _ab50_a) and ((_r3m_a is not None and _r3m_a <= -3.0) or (_r1m_a is not None and _r1m_a <= -3.0))
+        _mp95_a = ((precio_compra - precio_actual) / precio_actual) * 100.0 if precio_compra > 0 else 0.0
+        _mp90_a = ((precio_acumulacion - precio_actual) / precio_actual) * 100.0 if precio_acumulacion > 0 else _mp95_a
+        ciclo_az_det = f"SMA50: {'encima' if _ab50_a else 'debajo'} · 1M {f_num(_r1m_a, 1, '%', True) if _r1m_a is not None else 'N/D'} · 3M {f_num(_r3m_a, 1, '%', True) if _r3m_a is not None else 'N/D'} · Reb.52s +{f_num(_reb52_a, 1, '%')}"
+        if precio_actual <= precio_compra:
+            if (_gir_ra or _freb_a) and _mp95_a <= 7.0:
+                ciclo_az_lbl, ciclo_az_col = f"🚀 R · Escapa P95 ({f_num(_mp95_a, 1, '%', True)})", "#ff9800"
+            elif _gir_ra or _freb_a:
+                ciclo_az_lbl, ciclo_az_col = f"↗️ R · Girando ({f_num(_mp95_a, 1, '%', True)} a P95)", "#7cfc00"
+            elif _cay_da:
+                ciclo_az_lbl, ciclo_az_col = f"↘️ D · Cayendo ({f_num(_mp95_a, 1, '%', True)} a P95)", "#00d4ff"
+            else:
+                ciclo_az_lbl, ciclo_az_col = f"🟢 U · Base P95 ({f_num(_mp95_a, 1, '%', True)})", "#21c354"
+        elif precio_acumulacion > 0 and precio_actual <= precio_acumulacion:
+            if (_gir_ra or _freb_a) and _mp90_a <= 6.0:
+                ciclo_az_lbl, ciclo_az_col = f"🚀 R · Escapa P90 ({f_num(_mp90_a, 1, '%', True)})", "#ff9800"
+            elif _gir_ra or _freb_a:
+                ciclo_az_lbl, ciclo_az_col = f"↗️ R · Saliendo ({f_num(_mp90_a, 1, '%', True)} a P90)", "#7cfc00"
+            elif _cay_da:
+                ciclo_az_lbl, ciclo_az_col = f"↘️ D · Hacia P95 ({f_num(_mp95_a, 1, '%', True)})", "#00d4ff"
+            else:
+                ciclo_az_lbl, ciclo_az_col = f"🔵 U · Zona P90 ({f_num(_mp90_a, 1, '%', True)})", "#29b6f6"
+        elif precio_venta > 0 and precio_actual >= precio_venta:
+            ciclo_az_lbl, ciclo_az_col = ("↘️ D · Desde Techo" if _cay_da else "🔴 O · Techo P05"), "#ff4b4b"
+        elif precio_acumulacion > 0 and precio_actual <= precio_acumulacion * 1.05 and (_gir_ra or _ab50_a):
+            ciclo_az_lbl, ciclo_az_col = "↗️ R · Recién salida", "#faca2b"
+        elif _ab50_a or (_r3m_a is not None and _r3m_a >= 0):
+            ciclo_az_lbl, ciclo_az_col = "↗️ R · Alcista", "#21c354"
+        else:
+            ciclo_az_lbl, ciclo_az_col = "↘️ D · Corrigiendo", "#faca2b"
+    except Exception:
+        pass
+
+    # Payout BPA conservador (FY si TTM está artificialmente bajo por un extraordinario)
+    bpa_fy_az = float(s_eps.iloc[-1]) if not s_eps.empty else 0.0
+    pay_bpa_fy_az = (forward_dividend / bpa_fy_az * 100.0) if (bpa_fy_az > 0 and forward_dividend > 0) else 0.0
+    pay_bpa_eval_az = payout_ratio
+    if pay_bpa_fy_az > 0 and (payout_ratio <= 0 or (pay_bpa_fy_az > payout_ratio * 1.25 and pay_bpa_fy_az < 250)):
+        pay_bpa_eval_az = pay_bpa_fy_az
+
+    # Deuda LP / Capitalización (o Market Cap si patrimonio contable negativo por recompras)
+    dlp_raw_az = ultimo_valor_tabla(bs_stmt, ["Long Term Debt", "Long Term Debt And Capital Lease Obligation"]) * fx_rate
+    patrimonio_neg_az = (total_equity_raw <= 0)
+    dlp_cap_cont_az = (dlp_raw_az / (dlp_raw_az + total_equity_raw) * 100.0) if (dlp_raw_az > 0 and (dlp_raw_az + total_equity_raw) > 0) else (0.0 if total_debt <= 0 else None)
+    uso_mcap_dlp_az = False
+    if (patrimonio_neg_az or (dlp_cap_cont_az is not None and dlp_cap_cont_az > 95.0)) and dlp_raw_az > 0 and market_cap > 0:
+        dlp_cap_eval_az = (dlp_raw_az / (dlp_raw_az + market_cap)) * 100.0
+        uso_mcap_dlp_az = True
+    else:
+        dlp_cap_eval_az = dlp_cap_cont_az
+
+    # Tendencia BPA (Weiss >= 7/12A = 58%)
+    eps_v_az = [float(x) for x in s_eps.values if pd.notna(x)]
+    eps_tr_az = max(0, len(eps_v_az) - 1)
+    eps_sub_az = sum(1 for i_e in range(1, len(eps_v_az)) if eps_v_az[i_e] > eps_v_az[i_e - 1] * 1.005)
+    pct_eps_az = (eps_sub_az / eps_tr_az) if eps_tr_az > 0 else 0.0
+    sin_perd_az = len(eps_v_az) >= 1 and all(v > 0 for v in eps_v_az[-3:])
+    crec_eps_ok_az = (len(eps_v_az) >= 2 and eps_v_az[-1] > eps_v_az[0] and sin_perd_az and pct_eps_az >= 0.58)
+    eps_lbl_az = "BPA alcista" if crec_eps_ok_az else ("BPA estable" if (sin_perd_az and len(eps_v_az) >= 2 and (eps_sub_az >= 1 or eps_v_az[-1] >= eps_v_az[0] * 0.92)) else "BPA irregular")
+
+    # Umbrales unificados Weiss + DGI Moderno
+    lim_pw_v_az = 75.0 if es_util_o_reit_est else 50.0
+    lim_pw_a_az = 88.0 if es_util_o_reit_est else 70.0
+    lim_dlp_v_az = 65.0 if es_util_o_reit_est else 50.0
+    lim_cr_w_az = 1.0 if es_util_o_reit_est else 2.0
+    lim_pfcf_v_az = 75.0 if es_util_o_reit_est else 60.0
+    lim_pfcf_a_az = 90.0 if es_util_o_reit_est else 75.0
+    lim_mult_v_az = 16.0 if es_reit_puro else 20.0
+    lim_mult_a_az = 22.0 if es_reit_puro else 25.0
+    lim_dn_fcf_v_az = 6.0 if es_util_o_reit_est else 4.0
+    lim_dn_fcf_a_az = 8.5 if es_util_o_reit_est else 6.0
+    lim_dn_eb_v_az = 6.0 if es_reit_puro else (4.5 if es_utility_pura else 2.5)
+    lim_dn_eb_a_az = 8.0 if es_reit_puro else (6.0 if es_utility_pura else 3.8)
+    lim_cap_v_az = 60.0 if es_util_o_reit_est else 35.0
+    lim_cap_a_az = 80.0 if es_util_o_reit_est else 65.0
+    lim_cob_d_v_az = 1.3 if es_util_o_reit_est else 1.5
+
+    capex_s_az = serie_historica_tabla(cf_stmt, ["Capital Expenditure", "Purchase Of PPE"], fx_rate).abs()
+    capex_ocf_az = (float(capex_s_az.iloc[-1]) / float(s_ocf.iloc[-1]) * 100.0) if (not capex_s_az.empty and not s_ocf.empty and float(s_ocf.iloc[-1]) > 0) else None
+    dn_fcf_az = 0.0 if tiene_caja_neta_az else ((deuda_neta / flujo_caja_referencia) if flujo_caja_referencia > 0 else (99.0 if deuda_neta > 0 else None))
+    cob_div_fcf_az = (100.0 / payout_fcf) if (0 < payout_fcf < 500) else None
+    fcf_sin_neg_az = (all(float(v) > 0 for v in (s_ocf.tail(3) if es_reit_puro else s_fcf.tail(3))) if (not s_ocf.empty if es_reit_puro else not s_fcf.empty) else (flujo_caja_referencia > 0))
+    conv_hist_az = []
+    if not s_ocf.empty and not s_net_inc.empty:
+        for y_c in s_ocf.index.intersection(s_net_inc.index):
+            if float(s_net_inc.loc[y_c]) > 0:
+                conv_hist_az.append(float(s_ocf.loc[y_c]) / float(s_net_inc.loc[y_c]) * 100.0)
+    conv_med_az = float(np.mean(conv_hist_az)) if conv_hist_az else cash_conversion_pct
+
+    def _ev_az(ok_v: bool, warn_v: bool):
+        if ok_v: return "✅", "#21c354", 1.0
+        if warn_v: return "⚠️", "#faca2b", 0.5
+        return "❌", "#ff4b4b", 0.0
+
+    # 6 Principales Weiss (IQT)
+    wi1_i, wi1_c, wi1_p = _ev_az(años_pagando >= 25 and racha_sin_recortes >= 12 and (dgr_1y is None or dgr_1y >= -1.0), años_pagando >= 12 and racha_sin_recortes >= 5)
+    wi2_i, wi2_c, wi2_p = _ev_az(subidas_12a_az >= 5 and (dgr_1y is None or dgr_1y >= -1.0), subidas_12a_az >= 3)
+    wi3_i, wi3_c, wi3_p = _ev_az(rat_eval_sc_az >= 7.0, rat_eval_sc_az >= 5.0)
+    wi4_i, wi4_c, wi4_p = _ev_az((shares >= 5e6) or (shares <= 0 and market_cap >= 5e9), (shares >= 1e6) or market_cap >= 1e9)
+    wi5_i, wi5_c, wi5_p = _ev_az(market_cap >= 5e9 and (respaldo_institucional >= 30.0 or respaldo_institucional == 0.0), market_cap >= 1e9 and (respaldo_institucional >= 15.0 or respaldo_institucional == 0.0))
+    wi6_i, wi6_c, wi6_p = _ev_az(crec_eps_ok_az, sin_perd_az and len(eps_v_az) >= 2 and (eps_sub_az >= 1 or eps_v_az[-1] >= eps_v_az[0] * 0.92))
+    score_weiss_iqt_az = round(wi1_p + wi2_p + wi3_p + wi4_p + wi5_p + wi6_p, 1)
+
+    # 6 Secundarios Weiss (Dividends Don't Lie)
+    ws1_i, ws1_c, ws1_p = _ev_az(precio_actual <= precio_acumulacion, precio_acumulacion < precio_actual < precio_venta)
+    ws2_i, ws2_c, ws2_p = _ev_az(0 < per <= 20.0, 20.0 < per <= 25.0)
+    ws3_i, ws3_c, ws3_p = _ev_az(0 < price_to_book <= 2.0, patrimonio_neg_az or (2.0 < price_to_book <= 4.0))
+    ws4_i, ws4_c, ws4_p = _ev_az(0 < pay_bpa_eval_az <= lim_pw_v_az and (dgr_1y is None or dgr_1y >= -1.0), 0 < pay_bpa_eval_az <= lim_pw_a_az)
+    if es_financiera:
+        ws5_i, ws5_c, ws5_p = _ev_az((metrica_rentabilidad or 0) >= 12.0, (metrica_rentabilidad or 0) >= 8.0)
+    else:
+        dlp_ok_az = (dlp_cap_eval_az is not None and dlp_cap_eval_az <= lim_dlp_v_az) and (deuda_ebitda <= lim_dn_eb_a_az)
+        dlp_warn_az = (dlp_cap_eval_az is not None and dlp_cap_eval_az <= lim_dlp_v_az + 15.0) or (deuda_ebitda <= lim_dn_eb_a_az)
+        cr_ok_az = current_ratio >= lim_cr_w_az
+        cr_warn_az = current_ratio >= (0.85 if es_util_o_reit_est else 1.0)
+        ws5_i, ws5_c, ws5_p = _ev_az(dlp_ok_az and cr_ok_az, dlp_ok_az or (dlp_warn_az and (cr_ok_az or cr_warn_az)))
+    dgr_ws6_az = dgr_12y_az if dgr_12y_az is not None else dgr_5y
+    ws6_i, ws6_c, ws6_p = _ev_az(
+        (sello_g_tipo_az == "G") or (not cumple_12a_g_az and dgr_ws6_az is not None and dgr_ws6_az >= 10.0),
+        (sello_g_tipo_az == "g") or (dgr_ws6_az is not None and dgr_ws6_az >= 5.0),
+    )
+    score_weiss_sec_az = round(ws1_p + ws2_p + ws3_p + ws4_p + ws5_p + ws6_p, 1)
+
+    # 6 Calidad de Caja (DGI Moderno)
+    dg1_i, dg1_c, dg1_p = _ev_az(racha_sin_recortes >= 10 and (dgr_5y is None or dgr_5y >= 5.0) and (dgr_1y is None or dgr_1y >= -1.0), racha_sin_recortes >= 5 and (dgr_5y is None or dgr_5y > 0.0) and (dgr_1y is None or dgr_1y >= -1.0))
+    if es_financiera:
+        dg2_i, dg2_c, dg2_p = _ev_az(0 < pay_bpa_eval_az <= 50.0, 0 < pay_bpa_eval_az <= 70.0)
+        dg3_i, dg3_c, dg3_p = _ev_az(bpa_trailing > 0 and (cash_conversion_pct is None or cash_conversion_pct >= 85.0), bpa_trailing > 0)
+        dg4_i, dg4_c, dg4_p = _ev_az((metrica_rentabilidad or 0) >= 12.0, (metrica_rentabilidad or 0) >= 8.0)
+        dg5_i, dg5_c, dg5_p = _ev_az((metrica_rentabilidad or 0) >= 12.0 and rat_eval_sc_az >= 7.0, (metrica_rentabilidad or 0) >= 8.0 and rat_eval_sc_az >= 5.0)
+    else:
+        dg2_i, dg2_c, dg2_p = _ev_az(fcf_sin_neg_az and (0 < payout_fcf <= lim_pfcf_v_az) and (cob_div_fcf_az is None or cob_div_fcf_az >= lim_cob_d_v_az), (0 < payout_fcf <= lim_pfcf_a_az) and (cob_div_fcf_az is None or cob_div_fcf_az >= 1.1))
+        dg3_i, dg3_c, dg3_p = _ev_az((cash_conversion_pct is not None and cash_conversion_pct >= 95.0) and (conv_med_az is None or conv_med_az >= 90.0), (cash_conversion_pct is not None and cash_conversion_pct >= 80.0) or (conv_med_az is not None and conv_med_az >= 80.0))
+        roic_ok_az = (metrica_rentabilidad is None) or (metrica_rentabilidad >= 12.0)
+        roic_warn_az = (metrica_rentabilidad is None) or (metrica_rentabilidad >= 8.0)
+        marg_ok_az = (fcf_margin_pct is not None and fcf_margin_pct >= 10.0)
+        marg_warn_az = (fcf_margin_pct is not None and fcf_margin_pct >= 6.0)
+        cap_ok_az = (capex_ocf_az is None) or (capex_ocf_az <= lim_cap_v_az + 10.0)
+        dg4_i, dg4_c, dg4_p = _ev_az(roic_ok_az and marg_ok_az and cap_ok_az, (roic_warn_az and marg_warn_az) or (marg_ok_az and cap_ok_az))
+        dn_fcf_ok_az = (dn_fcf_az is not None and dn_fcf_az <= lim_dn_fcf_v_az)
+        dn_fcf_warn_az = (dn_fcf_az is not None and dn_fcf_az <= lim_dn_fcf_a_az)
+        dn_eb_ok_az = (deuda_ebitda <= lim_dn_eb_v_az)
+        dn_eb_warn_az = (deuda_ebitda <= lim_dn_eb_a_az)
+        cob_ok_az = (cobertura_intereses is None) or (cobertura_intereses >= (2.5 if es_reit_puro else 5.0))
+        dg5_i, dg5_c, dg5_p = _ev_az(dn_fcf_ok_az and dn_eb_ok_az and cob_ok_az, (dn_fcf_warn_az and dn_eb_warn_az) or (dn_eb_ok_az and cob_ok_az))
+    if es_reit_puro:
+        dg6_i, dg6_c, dg6_p = _ev_az(crecimiento_fcf_sh_3y is not None and crecimiento_fcf_sh_3y >= 3.0, crecimiento_fcf_sh_3y is not None and crecimiento_fcf_sh_3y >= 0.0)
+    else:
+        dg6_i, dg6_c, dg6_p = _ev_az(
+            (crecimiento_fcf_sh_3y is not None and crecimiento_fcf_sh_3y >= 5.0 and recompras_anualizadas >= -0.5) or ((crecimiento_fcf_sh_3y or 0) >= 2.0 and recompras_anualizadas >= 0.5),
+            crecimiento_fcf_sh_3y is not None and crecimiento_fcf_sh_3y >= 0.0 and recompras_anualizadas >= -1.5,
+        )
+    score_dgi_fcf_az = round(dg1_p + dg2_p + dg3_p + dg4_p + dg5_p + dg6_p, 1)
+
+    # 4 Entrada Hoy (DGI Moderno)
+    vd1_i, vd1_c, vd1_p = _ev_az(0 < p_fcf <= lim_mult_v_az, lim_mult_v_az < p_fcf <= lim_mult_a_az) if not (es_financiera and p_fcf <= 0) else _ev_az(0 < per <= 15.0, 15.0 < per <= 20.0)
+    vd2_i, vd2_c, vd2_p = _ev_az(fcf_yield >= max(5.0, yield_actual * 1.3), fcf_yield > yield_actual and fcf_yield >= 3.5)
+    vd3_i, vd3_c, vd3_p = _ev_az(chowder_5y is not None and chowder_5y >= chowder_target, chowder_5y is not None and chowder_5y >= (chowder_target - 2.0))
+    vd4_i, vd4_c, vd4_p = _ev_az(shareholder_yield >= 4.5 and (es_reit_puro or recompras_anualizadas >= -0.5), shareholder_yield >= 2.5)
+    score_dgi_val_az = round(vd1_p + vd2_p + vd3_p + vd4_p, 1)
+
+    # Añadir alerta de rating especulativo si aplica
+    if rat_eval_sc_az > 0 and rat_eval_sc_az < 5.0:
+        banderas_rojas.append(f"🚨 **Rating Crediticio Especulativo ({rat_eval_lbl_az} · {rat_eval_src_az}):** Por debajo de Grado de Inversión (BBB-).")
+
+    score_val = min(10.0, round((score_weiss_sec_az / 6.0) * 5.0 + (score_dgi_val_az / 4.0) * 5.0, 1))
+    score_calidad = max(1.0, min(10.0, round((score_weiss_iqt_az / 6.0) * 4.5 + (score_dgi_fcf_az / 6.0) * 5.5 - min(2.5, penalizacion_calidad), 1)))
     score_total_20 = round(score_calidad + score_val, 1)
 
     posible_trampa_valor = (precio_actual <= precio_acumulacion) and (
-        score_calidad < 5.5
-        or safety_score < 45
-        or (not es_financiera and payout_fcf > 95.0)
-        or (dgr_1y is not None and dgr_1y < -2.0)
+        score_calidad < 5.0
+        or (score_dgi_fcf_az < 2.5 and not es_financiera)
+        or (not es_reit_puro and not es_financiera and payout_fcf >= 100.0)
+        or (dgr_1y is not None and dgr_1y < -3.0 and racha_sin_recortes == 0)
+        or (rat_eval_sc_az > 0 and rat_eval_sc_az < 5.0)
     )
 
     # Disciplina de Precio Máximo de Entrada según Calidad (Geraldine Weiss)
-    if score_calidad >= 8.0 and safety_score >= 70:
+    if score_weiss_iqt_az >= 4.5 and score_dgi_fcf_az >= 4.5:
         precio_objetivo_calidad = precio_acumulacion
-        regla_entrada_calidad = "Calidad Élite (≥8,0): Máximo entrada en Zona Acumulación (P90). Nunca a Precio Justo."
-    elif score_calidad >= 6.5 and safety_score >= 55:
+        regla_entrada_calidad = "Calidad Élite (Weiss ≥4,5 y DGI ≥4,5): Máximo entrada en Zona Acumulación (P90)."
+    elif score_weiss_iqt_az >= 3.5 and score_dgi_fcf_az >= 3.5:
         precio_objetivo_calidad = round((precio_acumulacion + precio_compra) / 2.0, 2)
-        regla_entrada_calidad = "Calidad Sólida (6,5–7,9): Entrada óptima entre P90 y Suelo Estricto P95."
+        regla_entrada_calidad = "Calidad Sólida: Entrada óptima entre P90 y Suelo Estricto P95."
     else:
         precio_objetivo_calidad = precio_compra
-        regla_entrada_calidad = "Calidad Moderada (<6,5): Exige Margen de Seguridad Máximo en Suelo Estricto (P95)."
+        regla_entrada_calidad = "Calidad Moderada / Vigilar: Exige Margen de Seguridad Máximo en Suelo Estricto (P95)."
 
     dist_obj_calidad_pct = ((precio_actual - precio_objetivo_calidad) / precio_objetivo_calidad) * 100.0 if precio_objetivo_calidad > 0 else 0.0
 
@@ -1721,17 +2140,23 @@ def ejecutar_analisis_completo():
     aviso_fx = f" · 💱 FX {curr_fin}→{currency} ({f_num(fx_rate, 3)})" if fx_rate != 1.0 else ""
     hora_str = ahora_madrid.strftime("%H:%M")
 
+    rat_badge_cls = "badge-verde" if rat_eval_sc_az >= 7.0 else ("badge-ambar" if rat_eval_sc_az >= 5.0 else "badge-rojo")
+    rat_badge_txt = f"🛡️ Rating {rat_eval_lbl_az} ({rat_eval_src_az})" if rat_eval_lbl_az != "N/D" else "🛡️ Rating N/D"
+    logo_html_az = _html_logo_empresa_az(ticker_symbol, info.get("website", ""), size=40)
     st.markdown(
         f"""
         <div class="notranslate" translate="no" style="background:#16191F; border:1px solid #2A2F3A; border-radius:12px; padding:14px 18px; margin-bottom:10px;">
             <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px;">
-                <div style="font-size:1.38rem; font-weight:800; color:#f9fafb; line-height:1.2;">
-                    {nombre_empresa} <span style="color:#00d4ff;">({ticker_symbol})</span>
+                <div style="display:flex; align-items:center; gap:11px;">
+                    {logo_html_az}
+                    <div style="font-size:1.38rem; font-weight:800; color:#f9fafb; line-height:1.2;">
+                        {nombre_empresa} <span style="color:#00d4ff;">({ticker_symbol})</span>
+                    </div>
                 </div>
                 <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
                     <span class="badge-azul">{tipo_empresa_txt}</span>
                     <span class="badge-morado">{arquetipo_dgi}</span>
-                    <span class="{safety_cls}">🛡️ Cupón: {safety_score}/100 ({safety_label})</span>
+                    <span class="{rat_badge_cls}">{rat_badge_txt}</span>
                 </div>
             </div>
             <div style="font-size:0.84rem; color:#9ca3af; line-height:1.5;">
@@ -1752,7 +2177,7 @@ def ejecutar_analisis_completo():
         """
         <div class="quick-nav notranslate" translate="no">
             <a href="#sec-entrada">1. 🎯 Entrada Weiss & Plan</a>
-            <a href="#sec-calidad">2. 🛡️ Calidad Blue-Chip (5 Pilares)</a>
+            <a href="#sec-calidad">2. 🛡️ Calidad Weiss, DGI & Rating</a>
             <a href="#sec-salud">3. 📊 Salud Financiera & Gráficos</a>
             <a href="#sec-chowder">4. 🥣 Chowder & Proyección 15A</a>
             <a href="#sec-tecnico">5. 🔎 Timing Técnico (Francotirador)</a>
@@ -1762,79 +2187,102 @@ def ejecutar_analisis_completo():
         unsafe_allow_html=True,
     )
 
-    # 4 Tarjetas Ejecutivas de Decisión Instantánea
-    c_cal = "#21c354" if score_calidad >= 8.0 else ("#faca2b" if score_calidad >= 6.0 else "#ff4b4b")
-    c_val = "#21c354" if score_val >= 7.0 else ("#faca2b" if score_val >= 4.2 else "#ff4b4b")
+    # 4 Tarjetas Ejecutivas de Decisión Instantánea (100% alineadas con Weiss TV y Radar)
+    c_wi = "#21c354" if score_weiss_iqt_az >= 4.5 else ("#faca2b" if score_weiss_iqt_az >= 3.0 else "#ff4b4b")
+    c_dg = "#21c354" if score_dgi_fcf_az >= 4.5 else ("#faca2b" if score_dgi_fcf_az >= 3.0 else "#ff4b4b")
+    c_rt = _color_rating_az(rat_eval_lbl_az)
     c_obj = "#21c354" if precio_actual <= precio_objetivo_calidad else ("#faca2b" if precio_actual <= precio_objetivo_calidad * 1.07 else "#ff4b4b")
-    c_tot = "#21c354" if score_total_20 >= 14.5 else ("#00d4ff" if score_total_20 >= 11.5 else ("#faca2b" if score_total_20 >= 9.0 else "#ff4b4b"))
 
+    sub_rat_card = (
+        f"Fórmula Damodaran: <strong>{rat_sint_az or 'N/D'}</strong> · {txt_desv_az}"
+        if ref_rat_az
+        else f"Sin rating S&P público · {_desc_rating_az(rat_eval_lbl_az)}"
+    )
+    mid_rat_card = (
+        f"{ref_rat_az.get('agencia', 'S&P')} verif. {rat_fch_az} · {rat_persp_az}"
+        if ref_rat_az
+        else "Calculado por Fórmula Damodaran"
+    )
     st.markdown(
         f"""
         <div class="exec-grid notranslate" translate="no">
-            <div class="card-kpi" style="--accent:{c_cal}; --val-color:{c_cal};">
-                <div class="card-kpi-label">🛡️ Calidad Blue-Chip Weiss</div>
-                <div class="card-kpi-val">{f_num(score_calidad, 1)} / 10</div>
-                <div class="card-kpi-mid">Seguridad cupón: <strong style="color:{safety_color};">{safety_score}/100</strong></div>
-                <div class="card-kpi-sub">{'Negocio sobresaliente' if score_calidad >= 8 else ('Sólido con buen precio' if score_calidad >= 6 else 'Calidad débil / vigilar')}</div>
+            <div class="card-kpi" style="--accent:{c_wi}; --val-color:{c_wi};">
+                <div class="card-kpi-label">💎 Calidad Geraldine Weiss</div>
+                <div class="card-kpi-val">{f_num(score_weiss_iqt_az, 1)} / 6,0{badge_kpi_g_az}</div>
+                <div class="card-kpi-mid">Filtros Compra: <strong>{f_num(score_weiss_sec_az, 1)} / 6,0</strong> · <span style="color:{ciclo_az_col}; font-weight:700;">{ciclo_az_lbl}</span></div>
+                <div class="card-kpi-sub">{'Blue-Chip Calidad Weiss' if score_weiss_iqt_az >= 4.5 else ('Calidad aceptable' if score_weiss_iqt_az >= 3.0 else 'No cumple perfil Blue-Chip')}</div>
             </div>
-            <div class="card-kpi" style="--accent:{c_val}; --val-color:{c_val};">
-                <div class="card-kpi-label">🏷️ Valoración & Entrada DGI</div>
-                <div class="card-kpi-val">{f_num(score_val, 1)} / 10</div>
-                <div class="card-kpi-mid">Yield Perc. <strong>{f_num(percentil_yield_actual, 0)}%</strong> · Chowder: <strong>{f_num(chowder_5y, 1) if chowder_5y is not None else 'N/D'}</strong></div>
-                <div class="card-kpi-sub">{'Oportunidad clara' if score_val >= 7 else ('Valoración razonable' if score_val >= 4.2 else 'Cotización exigente')}</div>
+            <div class="card-kpi" style="--accent:{c_dg}; --val-color:{c_dg};">
+                <div class="card-kpi-label">💧 Calidad DGI Moderno (FCF)</div>
+                <div class="card-kpi-val">{f_num(score_dgi_fcf_az, 1)} / 6,0</div>
+                <div class="card-kpi-mid">Entrada hoy: <strong>{f_num(score_dgi_val_az, 1)} / 4,0</strong> · P/{etiqueta_fcf}: <strong>{f_num(p_fcf, 1, 'x') if p_fcf > 0 else 'N/D'}</strong></div>
+                <div class="card-kpi-sub">{'Excelente generadora de caja' if score_dgi_fcf_az >= 4.5 else ('Calidad FCF aceptable' if score_dgi_fcf_az >= 3.0 else 'Baja calidad de caja')}</div>
+            </div>
+            <div class="card-kpi" style="--accent:{c_rt}; --val-color:{c_rt};">
+                <div class="card-kpi-label">🛡️ Calidad Crediticia</div>
+                <div class="card-kpi-val">{'🛡️ ' if ref_rat_az else '🧮 '}{rat_eval_lbl_az}</div>
+                <div class="card-kpi-mid">{mid_rat_card}</div>
+                <div class="card-kpi-sub">{sub_rat_card}</div>
             </div>
             <div class="card-kpi" style="--accent:{c_obj}; --val-color:{c_obj};">
                 <div class="card-kpi-label">🎯 Precio Máximo de Entrada</div>
                 <div class="card-kpi-val">{f_num(precio_objetivo_calidad, 2, sym)}</div>
                 <div class="card-kpi-mid">Hoy: <strong>{f_num(precio_actual, 2, sym)}</strong> ({f_num(dist_obj_calidad_pct, 1, '%', True)})</div>
-                <div class="card-kpi-sub">{'✅ En zona de entrada Weiss' if precio_actual <= precio_objetivo_calidad else '⏳ Esperar corrección'}</div>
-            </div>
-            <div class="card-kpi" style="--accent:{c_tot}; --val-color:{c_tot};">
-                <div class="card-kpi-label">⭐ Nota Global DGI</div>
-                <div class="card-kpi-val">{f_num(score_total_20, 1)} / 20</div>
-                <div class="card-kpi-mid">Bogle 5A: <strong>{f_num(retorno_bogle_neto, 1, '%/año', True)}</strong> neto</div>
-                <div class="card-kpi-sub">Calidad ({f_num(score_calidad, 1)}) + Valoración ({f_num(score_val, 1)})</div>
+                <div class="card-kpi-sub">Bogle 5A: <strong>{f_num(retorno_bogle_neto, 1, '%/año', True)}</strong> · {'✅ En zona' if precio_actual <= precio_objetivo_calidad else '⏳ Esperar'}</div>
             </div>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    # Veredicto Principal Geraldine Weiss
+    # Veredicto Principal Geraldine Weiss + DGI Moderno
+    resumen_notas_v = f"Weiss IQT {f_num(score_weiss_iqt_az, 1)}/6 · DGI FCF {f_num(score_dgi_fcf_az, 1)}/6 · Rating {rat_eval_lbl_az}"
+    cumple_chowder_az = bool(
+        chowder_5y is not None
+        and dgr_5y is not None
+        and dgr_5y > 0
+        and (dgr_1y is None or dgr_1y >= -1.0)
+        and chowder_5y >= chowder_target
+    )
     if posible_trampa_valor:
         st.error(
-            "🚨 **VEREDICTO WEISS — ALERTA DE TRAMPA DE VALOR (VALUE TRAP):** "
-            f"Cotiza con Yield alto ({f_num(yield_actual, 2, '%')}), pero su Calidad Blue-Chip es baja ({f_num(score_calidad, 1)}/10) "
-            "o la cobertura de caja está comprometida. Riesgo real de recorte del dividendo."
+            "🚨 **VEREDICTO — ALERTA DE TRAMPA DE VALOR (VALUE TRAP):** "
+            f"Cotiza con Yield alto ({f_num(yield_actual, 2, '%')}), pero presenta banderas rojas graves ({resumen_notas_v}). "
+            "Riesgo real de deterioro o recorte del dividendo."
         )
-    elif precio_actual <= precio_compra and score_calidad >= 7.5:
+    elif precio_actual <= precio_compra and score_weiss_iqt_az >= 4.0 and score_dgi_fcf_az >= 4.0 and cumple_chowder_az:
         st.success(
-            f"💎 **VEREDICTO WEISS — COMPRA FUERTE (CONVICCIÓN MÁXIMA):** Empresa Blue-Chip ({f_num(score_calidad, 1)}/10) "
+            f"👑 **VEREDICTO — COMPRA FUERTE (CONVICCIÓN MÁXIMA + CHOWDER ✅):** Blue-Chip sólida ({resumen_notas_v} · Chowder {f_num(chowder_5y, 1)} ≥ {f_num(chowder_target, 0)}) "
             f"cotizando un {f_num(abs(dist_suelo_pct), 1)}% por debajo de su Suelo Estricto ({f_num(precio_compra, 2, sym)})."
         )
-    elif precio_actual <= precio_acumulacion and score_calidad >= 7.5:
+    elif precio_actual <= precio_compra and score_weiss_iqt_az >= 4.0 and score_dgi_fcf_az >= 4.0:
         st.success(
-            f"🟢 **VEREDICTO WEISS — ZONA DE ACUMULACIÓN BLUE-CHIP:** Alta calidad ({f_num(score_calidad, 1)}/10) "
-            f"dentro del percentil 90 de Yield histórico ({f_num(precio_acumulacion, 2, sym)}). Margen de seguridad sólido para entrar por tramos."
+            f"⭐ **VEREDICTO — COMPRA CALIDAD (P95 · SIN CHOWDER):** Blue-Chip sólida ({resumen_notas_v}) "
+            f"cotizando bajo su Suelo Estricto ({f_num(precio_compra, 2, sym)}), pero sin superar todavía la Regla de Chowder ({f_num(chowder_5y, 1) if chowder_5y is not None else 'N/D'} vs {f_num(chowder_target, 0)})."
+        )
+    elif precio_actual <= precio_acumulacion and score_weiss_iqt_az >= 4.0 and score_dgi_fcf_az >= 4.0:
+        st.success(
+            f"🟢 **VEREDICTO — ZONA DE ACUMULACIÓN BLUE-CHIP:** Alta calidad ({resumen_notas_v}) "
+            f"dentro del percentil 90 de Yield histórico ({f_num(precio_acumulacion, 2, sym)}). Margen sólido para entrar por tramos."
         )
     elif precio_actual <= precio_compra:
         st.warning(
-            f"🟡 **VEREDICTO WEISS — EN SUELO DE COMPRA (CALIDAD MODERADA {f_num(score_calidad, 1)}/10):** "
-            f"Cotiza bajo su Suelo ({f_num(precio_compra, 2, sym)}), pero revisa los pilares de deuda, payout y crecimiento antes de entrar."
+            f"🟡 **VEREDICTO — EN SUELO DE COMPRA (CALIDAD INTERMEDIA · {resumen_notas_v}):** "
+            f"Cotiza bajo su Suelo ({f_num(precio_compra, 2, sym)}), pero revisa los puntos amarillos/rojos de Weiss y FCF antes de entrar."
         )
-    elif precio_actual <= precio_justo and score_calidad >= 8.0:
+    elif precio_actual <= precio_justo and score_weiss_iqt_az >= 4.5 and score_dgi_fcf_az >= 4.5:
         st.info(
-            f"⏳ **VEREDICTO WEISS — ESPERAR DESCUENTO REAL:** Cotiza bajo su Precio Justo ({f_num(precio_justo, 2, sym)}), "
-            f"pero la disciplina Weiss exige descuento contrastado. Tu techo de entrada es **{f_num(precio_objetivo_calidad, 2, sym)}** (P90)."
+            f"⏳ **VEREDICTO — ESPERAR DESCUENTO REAL ({resumen_notas_v}):** Cotiza bajo su Precio Justo ({f_num(precio_justo, 2, sym)}), "
+            f"pero la disciplina Weiss exige margen de seguridad. Tu techo de entrada es **{f_num(precio_objetivo_calidad, 2, sym)}** (P90)."
         )
     elif precio_actual >= precio_venta:
         st.error(
-            f"🔴 **VEREDICTO WEISS — SOBREVALORACIÓN EXTREMA:** Supera el Techo Histórico ({f_num(precio_venta, 2, sym)}). "
+            f"🔴 **VEREDICTO — SOBREVALORACIÓN EXTREMA ({resumen_notas_v}):** Supera el Techo Histórico ({f_num(precio_venta, 2, sym)}). "
             "No comprar; valorar rotación si el negocio pierde tracción."
         )
     else:
         st.info(
-            f"⏳ **VEREDICTO WEISS — MANTENER / PACIENCIA:** Cotiza a **{f_num(precio_actual, 2, sym)}** "
+            f"⏳ **VEREDICTO — MANTENER / PACIENCIA ({resumen_notas_v}):** Cotiza a **{f_num(precio_actual, 2, sym)}** "
             f"({f_num(pct_actual_vs_media, 1, '%', True)} vs Precio Justo). Precio objetivo ajustado por calidad: **{f_num(precio_objetivo_calidad, 2, sym)}**."
         )
 
@@ -2151,161 +2599,161 @@ def ejecutar_analisis_completo():
     section_header(
         "sec-calidad",
         "SECCIÓN 2",
-        "🛡️ Calidad Blue-Chip y Seguridad del Dividendo",
-        f"Score Calidad {f_num(score_calidad, 1)}/10 · Safety Score {safety_score}/100 · Global {f_num(score_total_20, 1)}/20",
+        "🛡️ Auditoría de Calidad: Geraldine Weiss, DGI Moderno y Rating Crediticio",
+        f"Weiss IQT {f_num(score_weiss_iqt_az, 1)}/6 · Weiss Compra {f_num(score_weiss_sec_az, 1)}/6 · DGI FCF {f_num(score_dgi_fcf_az, 1)}/6 · Entrada {f_num(score_dgi_val_az, 1)}/4",
     )
 
-    col_q1, col_q2 = st.columns([1.2, 1.0])
-    with col_q1:
-        def _barra_pilar(titulo, pts, max_pts, izq, der):
-            pct = max(4.0, min(100.0, (pts / max_pts) * 100.0)) if max_pts > 0 else 0.0
-            col_b = "#21c354" if pct >= 75 else ("#faca2b" if pct >= 50 else "#ff4b4b")
-            return (
-                f'<div class="pilar-box notranslate" translate="no">'
-                f'<div style="display:flex; justify-content:space-between; font-size:0.86rem; font-weight:700;">'
-                f'<span style="color:#eee;">{titulo}</span><span style="color:{col_b};">{f_num(pts, 2)} / {f_num(max_pts, 1)} pts</span></div>'
-                f'<div class="barra-fondo"><div style="width:{pct:.1f}%; height:100%; background:{col_b}; border-radius:4px;"></div></div>'
-                f'<div style="display:flex; justify-content:space-between; flex-wrap:wrap; gap:6px; font-size:0.78rem; color:#aaa;">'
-                f'<span>{izq}</span><span>{der}</span></div></div>'
-            )
+    def _sp_az(txt_s: str, col_s: str) -> str:
+        return f"<span style='color:{col_s};'>{txt_s}</span>"
 
-        c_deuda = "#21c354" if deuda_ebitda <= lim_deuda_optima else ("#faca2b" if deuda_ebitda <= lim_deuda_aceptable else "#ff4b4b")
-        c_cob = "#21c354" if (cobertura_intereses is None and deuda_neta == 0) or ((cobertura_intereses or 0) >= (3.2 if es_reit_puro else 6.0)) else ("#faca2b" if (cobertura_intereses or 0) >= (1.8 if es_reit_puro else 2.8) else "#ff4b4b")
-        c_cr = "#21c354" if current_ratio >= 1.3 else ("#faca2b" if current_ratio >= 1.0 else "#ff4b4b")
-        c_roe = "#21c354" if roe >= 14.0 else ("#faca2b" if roe >= 8.5 else "#ff4b4b")
-        p1_izq = (
-            f"Deuda Neta/EBITDA: <strong style='color:{c_deuda};'>{f_num(deuda_ebitda, 2, 'x') if deuda_ebitda < 900 else 'N/D'}</strong> <em>(≤{f_num(lim_deuda_optima, 1)}x)</em>"
-            if not es_financiera
-            else f"ROE Financiero: <strong style='color:{c_roe};'>{f_num(roe, 1, '%')}</strong>"
-        )
-        p1_der = f"Cob. Intereses: <strong style='color:{c_cob};'>{f_num(cobertura_intereses, 1, 'x') if cobertura_intereses else ('Sin Deuda' if deuda_neta == 0 else 'N/D')}</strong> · Liquidez: <strong style='color:{c_cr};'>{f_num(current_ratio, 2, 'x') if current_ratio > 0 else 'N/D'}</strong>"
+    sep_az = "<span style='color:#6b7280;'> · </span>"
 
-        c_pfcf = "#21c354" if (0 < payout_fcf <= payout_limite_fcf) else ("#faca2b" if (0 < payout_fcf <= payout_amarillo_fcf) else "#ff4b4b")
-        c_pbpa = "#21c354" if (0 < payout_ratio <= (55.0 if not es_utility_pura else 72.0)) else ("#faca2b" if (0 < payout_ratio <= (80.0 if not es_utility_pura else 88.0)) else "#ff4b4b")
-        c_conv = "#21c354" if (cash_conversion_pct or 0) >= 95.0 else ("#faca2b" if (cash_conversion_pct or 0) >= 80.0 else "#ff4b4b")
-        p2_izq = f"Payout {etiqueta_fcf}: <strong style='color:{c_pfcf};'>{f_num(payout_fcf, 1, '%') if 0 < payout_fcf < 500 else 'N/D'}</strong> <em>(<{f_num(payout_limite_fcf, 0)}%)</em>"
-        p2_der = f"Payout BPA: <strong style='color:{c_pbpa};'>{f_num(payout_ratio, 1, '%') if payout_ratio > 0 else 'N/D'}</strong> · Conv. Caja: <strong style='color:{c_conv};'>{f_num(cash_conversion_pct, 0, '%') if cash_conversion_pct else 'N/D'}</strong>"
-
-        c_moat = "#21c354" if (metrica_rentabilidad or 0) >= (30.0 if es_reit_puro else 14.5) else ("#faca2b" if (metrica_rentabilidad or 0) >= (18.0 if es_reit_puro else 8.0) else "#ff4b4b")
-        c_mop = "#21c354" if operating_margins >= 18.0 else ("#faca2b" if operating_margins >= 10.0 else "#ff4b4b")
-        c_v3 = "#21c354" if (revenue_cagr_3y or 0) >= 4.5 else ("#faca2b" if (revenue_cagr_3y or 0) >= 1.0 else "#ff4b4b")
-        p3_izq = f"{'ROE' if es_financiera else 'ROIC'}: <strong style='color:{c_moat};'>{f_num(metrica_rentabilidad, 1, '%') if metrica_rentabilidad else 'N/D'}</strong> · Margen EBIT: <strong style='color:{c_mop};'>{f_num(operating_margins, 1, '%')}</strong>"
-        p3_der = f"Margen {etiqueta_fcf}: <strong>{f_num(fcf_margin_pct, 1, '%') if fcf_margin_pct is not None else 'N/D'}</strong> · Ventas 3A: <strong style='color:{c_v3};'>{f_num(revenue_cagr_3y, 1, '%', True) if revenue_cagr_3y is not None else 'N/D'}</strong>"
-
-        c_racha = "#21c354" if racha_sin_recortes >= 20 else ("#00d4ff" if racha_sin_recortes >= 10 else ("#faca2b" if racha_sin_recortes >= 5 else "#ff4b4b"))
-        c_dg5 = "#21c354" if (dgr_5y or 0) >= 6.0 else ("#faca2b" if (dgr_5y or 0) >= 2.5 else "#ff4b4b")
-        c_r2 = "#21c354" if regularidad_div_r2 >= 85.0 else ("#faca2b" if regularidad_div_r2 >= 65.0 else "#ff4b4b")
-        p4_izq = f"Sin recortes: <strong style='color:{c_racha};'>{racha_sin_recortes}A</strong> ({racha_incrementos_puros}A subidas · {años_pagando}A pagando)"
-        p4_der = f"DGR 5A: <strong style='color:{c_dg5};'>{f_num(dgr_5y, 1, '%', True) if dgr_5y is not None else 'N/D'}</strong> · Regularidad R²: <strong style='color:{c_r2};'>{f_num(regularidad_div_r2, 0, '%')}</strong>"
-
-        c_rec = "#21c354" if recompras_anualizadas >= 0.5 else ("#faca2b" if recompras_anualizadas >= -0.5 else "#ff4b4b")
-        c_bpa = "#21c354" if (crecimiento_bpa_3y or 0) >= 6.5 else ("#faca2b" if (crecimiento_bpa_3y or 0) >= 2.0 else "#ff4b4b")
-        c_csh = "#21c354" if (crecimiento_fcf_sh_3y or 0) >= 6.0 else ("#faca2b" if (crecimiento_fcf_sh_3y or 0) >= 1.5 else "#ff4b4b")
-        p5_izq = f"Recompras Netas: <strong style='color:{c_rec};'>{f_num(recompras_anualizadas, 2, '%/año', True)}</strong>"
-        p5_der = f"BPA 3A: <strong style='color:{c_bpa};'>{f_num(crecimiento_bpa_3y, 1, '%', True) if crecimiento_bpa_3y is not None else 'N/D'}</strong> · {etiqueta_fcf}/acc 3A: <strong style='color:{c_csh};'>{f_num(crecimiento_fcf_sh_3y, 1, '%', True) if crecimiento_fcf_sh_3y is not None else 'N/D'}</strong>"
-
+    # Banner compacto de Rating Crediticio (Fórmula Damodaran + Rating Verificado S&P/Fitch)
+    if ref_rat_az:
         st.markdown(
-            _barra_pilar("1️⃣ Balance y Solvencia de Deuda", pilar1_pts, 2.0, p1_izq, p1_der)
-            + _barra_pilar("2️⃣ Cobertura por Caja y Calidad Contable", pilar2_pts, 2.5, p2_izq, p2_der)
-            + _barra_pilar("3️⃣ Foso Económico (Moat), ROIC y Márgenes", pilar3_pts, 2.0, p3_izq, p3_der)
-            + _barra_pilar("4️⃣ Historial Weiss y Consistencia del Cupón", pilar4_pts, 2.0, p4_izq, p4_der)
-            + _barra_pilar("5️⃣ Asignación de Capital y Crecimiento/Acción", pilar5_pts, 1.5, p5_izq, p5_der),
+            f"<div class='card-dgi notranslate' translate='no' style='display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:14px; padding:10px 16px;'>"
+            f"<div><span style='color:#9ca3af; font-size:0.78rem;'>Calidad Crediticia · {_desc_rating_az(rat_eval_lbl_az)}</span>"
+            f"<div style='color:#e5e7eb; font-size:0.86rem; margin-top:2px;'>{regla_entrada_calidad}</div></div>"
+            f"<div style='display:flex; align-items:center; gap:20px; flex-wrap:wrap;'>"
+            f"<div style='text-align:right; border-right:1px solid #2A2F3A; padding-right:18px;'>"
+            f"<div style='color:#9ca3af; font-size:0.72rem;'>Fórmula Damodaran</div>"
+            f"<div style='color:{_color_rating_az(rat_sint_az)}; font-size:1.18rem; font-weight:800;'>🧮 {rat_sint_az or 'N/D'}</div>"
+            f"<div style='color:{col_desv_az}; font-size:0.70rem; font-weight:600;'>Desv.: {txt_desv_az}</div></div>"
+            f"<div style='text-align:right;'>"
+            f"<div style='color:#9ca3af; font-size:0.72rem;'>Rating {ref_rat_az.get('agencia', 'S&P')} · Verif. {rat_fch_az}</div>"
+            f"<div style='color:{c_rt}; font-size:1.26rem; font-weight:800;'>🛡️ {rat_eval_lbl_az}</div>"
+            f"<div style='color:#9ca3af; font-size:0.70rem;'>Perspectiva: {rat_persp_az}</div></div></div></div>",
+            unsafe_allow_html=True,
+        )
+    else:
+        st.markdown(
+            f"<div class='card-dgi notranslate' translate='no' style='display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:14px; padding:10px 16px;'>"
+            f"<div><span style='color:#9ca3af; font-size:0.78rem;'>Calidad Crediticia (Calculado por Fórmula Damodaran)</span>"
+            f"<div style='color:#e5e7eb; font-size:0.86rem; margin-top:2px;'>{regla_entrada_calidad}</div></div>"
+            f"<div style='text-align:right;'><div style='color:{c_rt}; font-size:1.22rem; font-weight:800;'>🧮 {rat_eval_lbl_az}</div>"
+            f"<div style='color:#9ca3af; font-size:0.72rem;'>{_desc_rating_az(rat_eval_lbl_az)}</div></div></div>",
             unsafe_allow_html=True,
         )
 
-    with col_q2:
-        # Huella Pentagonal DGI (sincronizada 100% con los mismos scores)
-        p_yield_pct = (pts_yield / 4.0) * 100.0
-        p_mult_pct = ((pts_pfcf + pts_per + pts_chowder) / 6.0) * 100.0
-        p_caja_pct = (pilar2_pts / 2.5) * 100.0
-        p_solv_pct = ((pilar1_pts + pilar5_pts) / 3.5) * 100.0
-        p_foso_pct = ((pilar3_pts + pilar4_pts) / 4.0) * 100.0
+    tab_az_w, tab_az_d = st.tabs([
+        f"💎 Geraldine Weiss (IQT {f_num(score_weiss_iqt_az, 1)}/6 · Compra {f_num(score_weiss_sec_az, 1)}/6)",
+        f"💧 DGI Moderno FCF (Calidad {f_num(score_dgi_fcf_az, 1)}/6 · Entrada {f_num(score_dgi_val_az, 1)}/4)",
+    ])
 
-        cats_rad = [
-            f"Yield Weiss ({f_num(p_yield_pct, 0)}%)",
-            f"Múltiplos ({f_num(p_mult_pct, 0)}%)",
-            f"Caja ({f_num(p_caja_pct, 0)}%)",
-            f"Solv./Cap. ({f_num(p_solv_pct, 0)}%)",
-            f"Foso/Hist. ({f_num(p_foso_pct, 0)}%)",
+    def _render_cards_az(cards_list, cols_n=3, borde_sec=False):
+        borde_css = "border-color:rgba(56,189,248,0.22);" if borde_sec else ""
+        for idx_r in range(0, len(cards_list), cols_n):
+            fila_c = cards_list[idx_r:idx_r + cols_n]
+            st_cols = st.columns(cols_n)
+            for col_c, (tit_c, ic_c, col_v, val_html, sub_c, tip_c) in zip(st_cols, fila_c):
+                with col_c:
+                    st.markdown(
+                        f"<div class='card-dgi notranslate' translate='no' style='padding:10px 12px; min-height:84px; {borde_css}'>"
+                        f"<div style='display:flex; justify-content:space-between; font-size:0.78rem; color:#b2b5be; font-weight:700;'>"
+                        f"<span>{tit_c}</span><span class='az-tip-wrap'>{ic_c}<span class='az-tip-box'>{tip_c}</span></span></div>"
+                        f"<div style='color:{col_v}; font-size:0.88rem; font-weight:700; margin-top:4px;'>{val_html}</div>"
+                        f"<div style='color:#9ca3af; font-size:0.72rem; margin-top:2px;'>{sub_c}</div></div>",
+                        unsafe_allow_html=True,
+                    )
+
+    with tab_az_w:
+        inst_az_txt = ">99%" if respaldo_institucional > 99.5 else (f_num(respaldo_institucional, 0, "%") if respaldo_institucional > 0 else "N/D")
+        st.markdown(
+            f"<div style='display:flex; justify-content:space-between; align-items:center; margin:4px 2px 6px 2px;'>"
+            f"<span style='font-size:0.84rem; font-weight:800; color:#e2e8f0;'>💎 Criterios Principales · Calidad Blue-Chip (IQT)</span>"
+            f"<span style='font-size:0.84rem; font-weight:800; color:{c_wi};'>{f_num(score_weiss_iqt_az, 1)} / 6,0 criterios</span></div>",
+            unsafe_allow_html=True,
+        )
+        cards_wi_az = [
+            ("1. 25A Pagando Dividendo", wi1_i, wi1_c, f"{años_pagando}A pagando · Racha {racha_sin_recortes}A", "Meta IQT: ≥25 años sin interrupción", f"Registra {años_pagando} años pagando dividendo y {racha_sin_recortes}A sin recortes (meta Weiss: ≥25 años)."),
+            ("2. ≥ 5 Subidas en 12A", wi2_i, wi2_c, f"{subidas_12a_az} subidas en 12A{badge_sub_g_az}", f"Meta IQT: ≥5 subidas/12A · {lbl_dgr12_az} {txt_dgr12_az}", f"{subidas_12a_az} subidas de dividendo en los últimos 12 años (Weiss exige ≥5)."),
+            ("3. Rating S&P (Categoría A)", wi3_i, wi3_c, f"{rat_eval_lbl_az} ({rat_eval_src_az})", "Meta IQT: S&P categoría A (≥ A-)", f"Rating {rat_eval_lbl_az} ({rat_eval_src_az}): Weiss exige categoría A (≥A-); BBB es aceptable."),
+            ("4. ≥ 5M de Acciones", wi4_i, wi4_c, f"{f_millones(shares, '')} acciones" if shares > 0 else "N/D", "Meta IQT: ≥5M acciones en circulación", "Weiss exige al menos 5 millones de acciones en circulación para garantizar liquidez."),
+            ("5. ≥ 80 Institucionales", wi5_i, wi5_c, f"Inst. {inst_az_txt} · Cap. {f_millones(market_cap, sym)}", "Meta IQT: ≥80 inst. (proxy ≥30% / ≥5B)", "Respaldo institucional y escala Blue-Chip como proxy del requisito Weiss de ≥80 inversores institucionales."),
+            ("6. Beneficios (≥ 7/12A)", wi6_i, wi6_c, f"BPA {eps_sub_az}/{eps_tr_az} al alza · {eps_lbl_az}", f"Meta IQT: ≥7/12A (58%) · {'ROE' if es_financiera else 'ROIC'} {f_num(metrica_rentabilidad, 1, '%') if metrica_rentabilidad else 'N/D'}", f"El BPA subió en {eps_sub_az} de {eps_tr_az} ejercicios registrados (Weiss exige ≥7 de 12 años, 58%)."),
         ]
-        vals_rad = [p_yield_pct, p_mult_pct, p_caja_pct, p_solv_pct, p_foso_pct]
+        _render_cards_az(cards_wi_az, cols_n=3, borde_sec=False)
 
-        fig_rad = go.Figure()
-        fig_rad.add_trace(
-            go.Scatterpolar(
-                r=vals_rad + [vals_rad[0]],
-                theta=cats_rad + [cats_rad[0]],
-                fill="toself",
-                fillcolor="rgba(0, 212, 255, 0.22)",
-                line=dict(color="#00d4ff", width=2.4),
-                marker=dict(size=6, color="#00d4ff"),
-            )
-        )
-        fig_rad.update_layout(
-            template="plotly_dark",
-            polar=dict(
-                radialaxis=dict(visible=True, range=[0, 100], ticksuffix="%", gridcolor="rgba(255,255,255,0.12)"),
-                angularaxis=dict(rotation=90, direction="clockwise", tickfont=dict(size=11, color="#ddd")),
-                bgcolor="rgba(0,0,0,0)",
-            ),
-            margin=dict(l=45, r=45, t=22, b=16),
-            height=260,
-            paper_bgcolor="rgba(0,0,0,0)",
-            showlegend=False,
-        )
-        st.plotly_chart(fig_rad, use_container_width=True, config={"staticPlot": True, "displayModeBar": False})
-
-        # Checklist Clásico de Geraldine Weiss (Blue-Chip) + Regla de entrada
-        es_bc_size = market_cap >= 10e9
-        es_inst_ok = respaldo_institucional >= 50.0
+        col_ws_az = "#21c354" if score_weiss_sec_az >= 4.5 else ("#faca2b" if score_weiss_sec_az >= 3.0 else "#ff4b4b")
         st.markdown(
-            f"""
-            <div class="card-dgi notranslate" translate="no" style="margin-top:-8px;">
-                <div style="font-size:0.84rem; color:#00d4ff; font-weight:700; margin-bottom:6px;">🏛️ Filtros Clásicos Blue-Chip (Geraldine Weiss)</div>
-                <div style="font-size:0.82rem; color:#d1d5db; line-height:1.58;">
-                    • <strong>Tamaño Blue-Chip (≥10 MM):</strong> <strong style="color:{'#21c354' if es_bc_size else '#faca2b'};">{f_millones(market_cap, sym)}</strong><br>
-                    • <strong>Respaldo Institucional (≥50%):</strong> <strong style="color:{'#21c354' if es_inst_ok else '#faca2b'};">{f_num(respaldo_institucional, 1, '%')}</strong><br>
-                    • <strong>Consistencia ({años_analisis}A):</strong> {incrementos_dividendo} subidas de dividendo{f' · BPA creció {años_crecimiento_bpa}/{total_años_bpa_datos} cierres' if total_años_bpa_datos > 0 else ''}<br>
-                    • <strong>Regla de Entrada:</strong> <span style="color:#bbb;">{regla_entrada_calidad}</span>
-                </div>
-            </div>
-            """,
+            f"<div style='display:flex; justify-content:space-between; align-items:center; margin:10px 2px 6px 2px; padding-top:8px; border-top:1px solid #2A2F3A;'>"
+            f"<span style='font-size:0.84rem; font-weight:800; color:#e2e8f0;'>🎯 Criterios Secundarios · Filtros de Compra y Seguridad (Dividends Don't Lie)</span>"
+            f"<span style='font-size:0.84rem; font-weight:800; color:{col_ws_az};'>{f_num(score_weiss_sec_az, 1)} / 6,0 filtros</span></div>",
             unsafe_allow_html=True,
         )
+        est_canal_az = "🟢 Infravalorada (P95)" if precio_actual <= precio_compra else ("🔵 Acumulación (P90)" if precio_actual <= precio_acumulacion else ("🔴 Sobrevalorada (P05)" if precio_actual >= precio_venta else "🟡 Zona Media"))
+        pb_txt_az = "Patrimonio neg. (recompras)" if patrimonio_neg_az else (f"P/B {f_num(price_to_book, 2, 'x')}" if price_to_book > 0 else "P/B N/D")
+        if es_financiera:
+            ws5_val_az = f"ROE {f_num(metrica_rentabilidad, 1, '%') if metrica_rentabilidad else 'N/D'}"
+            ws5_sub_az = "Financiera · Meta ROE ≥ 12%"
+        else:
+            c_dlp_a = "#21c354" if (dlp_cap_eval_az is not None and dlp_cap_eval_az <= lim_dlp_v_az) else ("#faca2b" if (dlp_cap_eval_az is not None and dlp_cap_eval_az <= lim_dlp_v_az + 15.0) else "#ff4b4b")
+            c_cr_a = "#21c354" if current_ratio >= lim_cr_w_az else ("#faca2b" if current_ratio >= (0.85 if es_util_o_reit_est else 1.0) else "#ff4b4b")
+            ws5_val_az = _sp_az(f"Deuda LP {f_num(dlp_cap_eval_az, 1, '%') if dlp_cap_eval_az is not None else 'N/D'}{' (Mkt)' if uso_mcap_dlp_az else ''}", c_dlp_a) + sep_az + _sp_az(f"Liq. {f_num(current_ratio, 2, 'x') if current_ratio > 0 else 'N/D'}", c_cr_a)
+            ws5_sub_az = f"Meta Weiss: Deuda LP ≤{f_num(lim_dlp_v_az, 0)}% · Liq. ≥{f_num(lim_cr_w_az, 1)}x"
+        cards_ws_az = [
+            ("1. Canal Yield Weiss", ws1_i, ws1_c, est_canal_az, f"{ciclo_az_lbl} · Suelo P95: {f_num(precio_compra, 2, sym)}", f"Disparador principal de compra de Weiss: Yield actual {f_num(yield_actual, 2, '%')} vs Suelo P95 ({f_num(precio_compra, 2, sym)}). Ciclo: {ciclo_az_lbl} ({ciclo_az_det})."),
+            ("2. PER (P/E) ≤ 20x", ws2_i, ws2_c, f"PER {f_num(per, 1, 'x') if per > 0 else 'N/D'}", f"Meta Weiss: ≤20x · Fwd P/E {f_num(per_forward, 1, 'x') if per_forward > 0 else 'N/D'}", "Regla secundaria de Weiss: no pagar más de 20x beneficios salvo crecimiento excepcional."),
+            ("3. Precio / Libro (P/B) ≤ 2x", ws3_i, ws3_c, pb_txt_az, "Meta clásica Weiss: P/B ≤ 2,0x", "Regla clásica 2 a 1 sobre valor contable. En empresas con fuertes recompras (patrimonio negativo) contrastar con FCF."),
+            (f"4. Payout BPA (≤ {f_num(lim_pw_v_az, 0)}%)", ws4_i, ws4_c, f"Payout {f_num(pay_bpa_eval_az, 1, '%') if pay_bpa_eval_az > 0 else 'N/D'}", f"Meta Weiss: ≤{f_num(lim_pw_v_az, 0)}% BPA", f"Límite clásico de Dividends Don't Lie: ≤{f_num(lim_pw_v_az, 0)}% sobre beneficios para proteger el cupón."),
+            ("5. Deuda LP y Liquidez 2:1", ws5_i, ws5_c, ws5_val_az, ws5_sub_az, f"Weiss exige Deuda LP ≤{f_num(lim_dlp_v_az, 0)}% de la capitalización y Ratio Corriente ≥{f_num(lim_cr_w_az, 1)}x."),
+            ('6. DGR 12A ≥ 10% (Sello "G"/"g")', ws6_i, ws6_c, f"{lbl_dgr12_az} {txt_dgr12_az}{badge_sello_az}", f"Meta G: ≥10% (12A y 3A/5A) · DGR5 {f_num(dgr_5y, 1, '%')}", f"IQT concede G (mayúscula) si crece ≥10% a 12A manteniendo ≥10% en 3A/5A, y g (minúscula) si supera el 10% a 12A pero ha frenado recientemente (DGR3A: {f_num(dgr_3y_az, 1, '%') if dgr_3y_az is not None else 'N/D'})."),
+        ]
+        _render_cards_az(cards_ws_az, cols_n=3, borde_sec=True)
 
-    # Desglose completo de los 20 puntos (en expander para mantener limpieza visual)
-    with st.expander(f"📋 Ver desglose detallado de los 20 puntos del Decálogo DGI ({f_num(score_total_20, 1)} / 20,0 pts)", expanded=False):
-        def _audit_row(titulo, val_txt, pts, pts_m, desc):
-            pct = (pts / pts_m * 100.0) if pts_m > 0 else 0.0
-            cls = "badge-verde" if pct >= 75 else ("badge-ambar" if pct >= 40 else "badge-rojo")
-            return (
-                f'<div class="pilar-box notranslate" translate="no">'
-                f'<div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">'
-                f'<span style="font-size:0.86rem; font-weight:600; color:#eee;">{titulo}: <strong style="color:#00d4ff;">{val_txt}</strong></span>'
-                f'<span class="{cls}">+{f_num(pts, 2)} / {f_num(pts_m, 1)}</span></div>'
-                f'<div style="font-size:0.78rem; color:#aaa; margin-top:3px;">{desc}</div></div>'
-            )
+    with tab_az_d:
+        st.markdown(
+            f"<div style='display:flex; justify-content:space-between; align-items:center; margin:4px 2px 6px 2px;'>"
+            f"<span style='font-size:0.84rem; font-weight:800; color:#e2e8f0;'>💎 Criterios Principales · Calidad de Caja y Negocio (DGI Moderno)</span>"
+            f"<span style='font-size:0.84rem; font-weight:800; color:{c_dg};'>{f_num(score_dgi_fcf_az, 1)} / 6,0 criterios</span></div>",
+            unsafe_allow_html=True,
+        )
+        c_r_az = "#21c354" if racha_sin_recortes >= 10 else ("#faca2b" if racha_sin_recortes >= 5 else "#ff4b4b")
+        c_d5_az = "#21c354" if (dgr_5y is not None and dgr_5y >= 5.0) else ("#faca2b" if (dgr_5y is not None and dgr_5y > 0) else "#ff4b4b")
+        c_pf_az = "#21c354" if (0 < payout_fcf <= lim_pfcf_v_az) else ("#faca2b" if (0 < payout_fcf <= lim_pfcf_a_az) else "#ff4b4b")
+        c_cd_az = "#21c354" if (cob_div_fcf_az is not None and cob_div_fcf_az >= lim_cob_d_v_az) else ("#faca2b" if (cob_div_fcf_az is not None and cob_div_fcf_az >= 1.1) else "#ff4b4b")
+        c_cv_az = "#21c354" if (cash_conversion_pct is not None and cash_conversion_pct >= 95.0) else ("#faca2b" if (cash_conversion_pct is not None and cash_conversion_pct >= 80.0) else "#ff4b4b")
+        c_cm_az = "#21c354" if (conv_med_az is not None and conv_med_az >= 90.0) else ("#faca2b" if (conv_med_az is not None and conv_med_az >= 80.0) else "#ff4b4b")
+        c_ro_az = "#21c354" if (metrica_rentabilidad is not None and metrica_rentabilidad >= 12.0) else ("#faca2b" if (metrica_rentabilidad is not None and metrica_rentabilidad >= 8.0) else "#ff4b4b")
+        c_mg_az = "#21c354" if (fcf_margin_pct is not None and fcf_margin_pct >= 10.0) else ("#faca2b" if (fcf_margin_pct is not None and fcf_margin_pct >= 6.0) else "#ff4b4b")
+        c_cp_az = "#21c354" if (capex_ocf_az is not None and capex_ocf_az <= lim_cap_v_az) else ("#faca2b" if (capex_ocf_az is not None and capex_ocf_az <= lim_cap_a_az) else "#9ca3af")
+        c_df_az = "#21c354" if (dn_fcf_az is not None and dn_fcf_az <= lim_dn_fcf_v_az) else ("#faca2b" if (dn_fcf_az is not None and dn_fcf_az <= lim_dn_fcf_a_az) else "#ff4b4b")
+        c_de_az = "#21c354" if (deuda_ebitda <= lim_dn_eb_v_az) else ("#faca2b" if (deuda_ebitda <= lim_dn_eb_a_az) else "#ff4b4b")
+        c_cf_az = "#21c354" if (crecimiento_fcf_sh_3y is not None and crecimiento_fcf_sh_3y >= (3.0 if es_reit_puro else 5.0)) else ("#faca2b" if (crecimiento_fcf_sh_3y is not None and crecimiento_fcf_sh_3y >= 0) else "#ff4b4b")
+        c_rc_az = "#21c354" if recompras_anualizadas > 0.2 else ("#faca2b" if recompras_anualizadas >= -0.5 else "#ff4b4b")
 
-        da1, da2 = st.columns(2)
-        with da1:
-            st.markdown(f"**🏷️ Valoración ({f_num(score_val, 1)} / 10,0 pts)**")
-            st.markdown(
-                _audit_row("Canal Yield Weiss", f"{f_num(yield_actual, 2, '%')} (Perc. {f_num(percentil_yield_actual, 0)}%)", pts_yield, 4.0, f"Máx. 4,0 pts en Suelo P95 ≤ {f_num(precio_compra, 2, sym)}.")
-                + _audit_row(f"Precio / {etiqueta_fcf}" if not (es_financiera and p_fcf <= 0) else "Precio / Libro (P/B)", f"{f_num(p_fcf, 1, 'x')}" if p_fcf > 0 else f"{f_num(price_to_book, 2, 'x')}", pts_pfcf, 2.5, f"Múltiplo óptimo exigido: ≤ {f_num(15.0 if es_reit_puro else mult_optimo, 1, 'x')}.")
-                + _audit_row("PER / P-FFO", f"{f_num(multiplo_per_eval, 1, 'x')}" if multiplo_per_eval > 0 else "N/D", pts_per, 2.0, f"Techo justo ajustado por crecimiento: ≤ {f_num(mult_optimo + 0.5, 1, 'x')}.")
-                + _audit_row("Regla de Chowder", f"{f_num(chowder_5y, 1)} pts" if chowder_5y is not None else "N/D", pts_chowder, 1.5, f"Objetivo ≥ {f_num(chowder_target, 0)} pts con crecimiento activo."),
-                unsafe_allow_html=True,
-            )
-        with da2:
-            st.markdown(f"**🛡️ Calidad Blue-Chip ({f_num(score_calidad, 1)} / 10,0 pts)**")
-            st.markdown(
-                _audit_row("Pilar 1 · Balance y Solvencia", f"Deuda/EBITDA {f_num(deuda_ebitda, 2, 'x') if deuda_ebitda < 900 else 'N/D'}", pilar1_pts, 2.0, f"Límite sectorial ≤ {f_num(lim_deuda_optima, 1, 'x')} y cobertura intereses holgada.")
-                + _audit_row(f"Pilar 2 · Cobertura {etiqueta_fcf}", f"Payout {f_num(payout_fcf, 1, '%') if 0 < payout_fcf < 500 else 'N/D'}", pilar2_pts, 2.5, f"Óptimo ≤ {f_num(payout_limite_fcf, 0, '%')} + conversión contable a caja.")
-                + _audit_row("Pilar 3 · Foso (ROIC y Márgenes)", f"{f_num(metrica_rentabilidad, 1, '%') if metrica_rentabilidad else 'N/D'} · Ventas {f_num(revenue_cagr_3y, 1, '%', True) if revenue_cagr_3y is not None else 'N/D'}", pilar3_pts, 2.0, "Rentabilidad sobre capital + expansión de ventas sin erosión de margen.")
-                + _audit_row("Pilar 4 · Historial y Consistencia", f"{racha_sin_recortes}A sin recorte · DGR5 {f_num(dgr_5y, 1, '%')}", pilar4_pts, 2.0, f"Regularidad exponencial R²={f_num(regularidad_div_r2, 0, '%')}.")
-                + _audit_row("Pilar 5 · Asignación de Capital", f"Recompras {f_num(recompras_anualizadas, 1, '%/a', True)}", pilar5_pts, 1.5, f"Creación de valor por acción (BPA 3A y {etiqueta_fcf}/acc)." + (f" Penalización banderas rojas: -{f_num(penalizacion_calidad, 1)} pts." if penalizacion_calidad > 0 else "")),
-                unsafe_allow_html=True,
-            )
+        dn_fcf_lbl_az = "Caja Neta" if tiene_caja_neta_az else (f"{f_num(dn_fcf_az, 1)} años {etiqueta_fcf}" if (dn_fcf_az is not None and dn_fcf_az < 90) else "N/D")
+        solv_val_az = (
+            f"ROE {f_num(metrica_rentabilidad, 1, '%') if metrica_rentabilidad else 'N/D'}"
+            if es_financiera else
+            _sp_az(dn_fcf_lbl_az, c_df_az) + sep_az + _sp_az(f"{f_num(deuda_ebitda, 2, 'x') if deuda_ebitda < 900 else 'N/D'} EBITDA", c_de_az)
+        )
+        solv_sub_az = "Financiera · Meta ROE ≥ 12%" if es_financiera else f"Meta: ≤{f_num(lim_dn_fcf_v_az, 0)}A {etiqueta_fcf} · ≤{f_num(lim_dn_eb_v_az, 1)}x EBITDA (Cob. {f_num(cobertura_intereses, 1, 'x') if cobertura_intereses else 'N/D'})"
+
+        cards_dg_az = [
+            ("1. Historial DGI (≥ 10A)", dg1_i, dg1_c, _sp_az(f"{racha_sin_recortes}A sin recortes", c_r_az) + sep_az + _sp_az(f"DGR5 {f_num(dgr_5y, 1, '%')}", c_d5_az), "Meta DGI: ≥10A sin recortes · DGR5 ≥5%", "Actualización DGI moderna: permite incorporar dividend growers de 10-24 años sin recortes."),
+            (f"2. Payout {etiqueta_fcf} (≤ {f_num(lim_pfcf_v_az, 0)}%)", dg2_i, dg2_c, _sp_az(f"Payout {f_num(payout_fcf, 1, '%') if 0 < payout_fcf < 500 else 'N/D'}", c_pf_az) + sep_az + _sp_az(f"Cob. {f_num(cob_div_fcf_az, 2, 'x') if cob_div_fcf_az else 'N/D'}", c_cd_az), f"Meta DGI: ≤{f_num(lim_pfcf_v_az, 0)}% · Cobertura ≥{f_num(lim_cob_d_v_az, 1)}x", f"El dividendo se paga con caja libre real: meta ≤{f_num(lim_pfcf_v_az, 0)}% y cobertura ≥{f_num(lim_cob_d_v_az, 1)}x."),
+            ("3. Conversión a Caja", dg3_i, dg3_c, _sp_az(f"{f_num(cash_conversion_pct, 0, '%') if cash_conversion_pct else 'N/D'}", c_cv_az) + sep_az + _sp_az(f"Media {f_num(conv_med_az, 0, '%') if conv_med_az else 'N/D'}", c_cm_az), "Meta: OCF / Bº Neto ≥95% (media ≥90%)", "Comprueba que el beneficio contable se convierte en dinero real en caja."),
+            ("4. ROIC, Margen y CapEx", dg4_i, dg4_c, _sp_az(f"{'ROE' if es_financiera else 'ROIC'} {f_num(metrica_rentabilidad, 1, '%') if metrica_rentabilidad else 'N/D'}", c_ro_az) + sep_az + _sp_az(f"Margen {f_num(fcf_margin_pct, 1, '%') if fcf_margin_pct else 'N/D'}", c_mg_az) + sep_az + _sp_az(f"CapEx {f_num(capex_ocf_az, 0, '%') if capex_ocf_az is not None else 'N/D'}", c_cp_az), f"Meta: ≥12% · Margen ≥10% · CapEx ≤{f_num(lim_cap_v_az, 0)}%", "Sustituye al viejo P/B ≤ 2x midiendo rentabilidad sobre capital invertido, margen FCF y necesidad de CapEx."),
+            ("5. Solvencia (Deuda Neta)", dg5_i, dg5_c, solv_val_az, solv_sub_az, f"Años de {etiqueta_fcf} íntegro necesarios para amortizar la Deuda Neta y apalancamiento sobre EBITDA."),
+            (f"6. {etiqueta_fcf}/acc & Recompras", dg6_i, dg6_c, _sp_az(f"CAGR {f_num(crecimiento_fcf_sh_3y, 1, '%/a', True) if crecimiento_fcf_sh_3y is not None else 'N/D'}", c_cf_az) + sep_az + _sp_az(f"Recomp. {f_num(recompras_anualizadas, 2, '%/a', True)}", c_rc_az), "Meta: ≥+5%/a sin dilución" if not es_reit_puro else "Meta REIT: OCF/acc ≥ +3%/a", "Generación creciente de caja por acción apoyada en recompras o estabilidad accionarial."),
+        ]
+        _render_cards_az(cards_dg_az, cols_n=3, borde_sec=False)
+
+        col_vd_az = "#21c354" if score_dgi_val_az >= 3.0 else ("#faca2b" if score_dgi_val_az >= 2.0 else "#ff4b4b")
+        st.markdown(
+            f"<div style='display:flex; justify-content:space-between; align-items:center; margin:10px 2px 6px 2px; padding-top:8px; border-top:1px solid #2A2F3A;'>"
+            f"<span style='font-size:0.84rem; font-weight:800; color:#e2e8f0;'>🎯 Valoración y Entrada Hoy (DGI Moderno)</span>"
+            f"<span style='font-size:0.84rem; font-weight:800; color:{col_vd_az};'>{f_num(score_dgi_val_az, 1)} / 4,0 filtros</span></div>",
+            unsafe_allow_html=True,
+        )
+        cards_vd_az = [
+            (f"1. Precio / {etiqueta_fcf} ≤ {f_num(lim_mult_v_az, 0)}x", vd1_i, vd1_c, f"{f_num(p_fcf, 1, 'x') if p_fcf > 0 else 'N/D'}", f"Atractivo ≤{f_num(lim_mult_v_az, 0)}x (equiv. PER 20)", f"Equivalente moderno sobre caja real al PER ≤ 20x de Geraldine Weiss."),
+            (f"2. {etiqueta_fcf} Yield vs Div.", vd2_i, vd2_c, f"{f_num(fcf_yield, 2, '%') if fcf_yield > 0 else 'N/D'}", f"vs Div. Yield {f_num(yield_actual, 2, '%')} (meta ≥5%)", "Rentabilidad por flujo de caja libre sobre cotización actual."),
+            ("3. Regla de Chowder", vd3_i, vd3_c, f"{f_num(chowder_5y, 1) if chowder_5y is not None else 'N/D'}", f"Objetivo ≥{f_num(chowder_target, 0)} (Yield + DGR5)", criterio_chowder_txt),
+            ("4. Shareholder Yield", vd4_i, vd4_c, f"{f_num(shareholder_yield, 2, '%')}", "Div. Yield + Recompras (≥4,5%)", "Retorno total real al accionista sumando dividendo anual y recompras netas."),
+        ]
+        _render_cards_az(cards_vd_az, cols_n=4, borde_sec=True)
 
     # ==========================================================================
     # SECCIÓN 3: SALUD FINANCIERA Y GRÁFICOS FUNDAMENTALES (SIN REDUNDANCIAS)
@@ -2422,7 +2870,7 @@ def ejecutar_analisis_completo():
         fcf_s = s_ocf if es_reit_puro else s_fcf
         years_sost = sorted(list(set(fcf_s.index) & set(s_div_cf.index)))
         if years_sost:
-            payout_recom = 75.0 if es_regulada_o_reit else 55.0
+            payout_recom = 75.0 if es_util_o_reit_est else 60.0
             x_y = [str(y) for y in years_sost]
             fcf_v = [float(fcf_s[y]) for y in years_sost]
             div_v = [float(s_div_cf[y]) for y in years_sost]
@@ -2624,8 +3072,8 @@ def ejecutar_analisis_completo():
         st.markdown(f"#### 🛡️ Solvencia: Deuda Neta vs {etiqueta_fcf} (Años para Pagar)")
         years_d = sorted(list(set(fcf_s.index) & set(s_debt.index)))
         if years_d:
-            u_anios_d = 5.0 if es_regulada_o_reit else 3.0
-            u_anios_max = 6.5 if es_regulada_o_reit else 4.2
+            u_anios_d = 6.0 if es_util_o_reit_est else 4.0
+            u_anios_max = 8.5 if es_util_o_reit_est else 6.0
             x_d = [str(y) for y in years_d]
             f_d = [float(fcf_s[y]) for y in years_d]
             nd_d = [float(max(0.0, s_debt.get(y, 0.0) - s_cash.get(y, 0.0))) for y in years_d]
